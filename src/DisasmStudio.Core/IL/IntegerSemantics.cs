@@ -1,7 +1,7 @@
 namespace DisasmStudio.Core.IL;
 
 /// <summary>Fixed-width integer semantics shared by folding and emulation.</summary>
-internal static class IntegerSemantics
+internal static partial class IntegerSemantics
 {
     public static long Mask(long value, int width) => width is <= 0 or >= 8
         ? value : value & ((1L << (width * 8)) - 1);

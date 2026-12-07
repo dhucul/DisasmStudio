@@ -1,7 +1,8 @@
-using System.Collections;
 using System.IO.Compression;
+using System.Collections.Immutable;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Resources;
-using ICSharpCode.Decompiler.Metadata;
 
 namespace DisasmStudio.Managed;
 
@@ -16,42 +17,61 @@ public static class ManagedResourceExtractor
 {
     private const int MaxResourceBytes = 256 * 1024 * 1024;
 
-    public static List<ManagedResourceEntry> Enumerate(MetadataFile pe)
+    public static List<ManagedResourceEntry> Enumerate(PEReader pe) => Enumerate(pe, default);
+
+    internal static List<ManagedResourceEntry> Enumerate(PEReader pe, ImmutableArray<byte> snapshot)
     {
+        var metadata = pe.GetMetadataReader();
         var list = new List<ManagedResourceEntry>();
-        foreach (var r in pe.Resources)
+        foreach (var handle in metadata.ManifestResources)
         {
-            if (r.ResourceType != ResourceType.Embedded)
+            var resource = metadata.GetManifestResource(handle);
+            string name = metadata.GetString(resource.Name);
+            if (!resource.Implementation.IsNil)
             {
-                list.Add(new ManagedResourceEntry(r.Name, ManagedResourceKind.Raw, 0, () => []));
+                list.Add(new ManagedResourceEntry(name, ManagedResourceKind.Raw, 0, () => []) { IsEmbedded = false });
                 continue;
             }
 
+            long offset = resource.Offset;
             byte[] raw;
-            try
-            {
-                using var s = r.TryOpenStream();
-                if (s is null) continue;
-                if (s.CanSeek) s.Position = 0;
-                raw = ReadAll(s);
-            }
-            catch { continue; }
+            try { raw = ReadEmbedded(pe, offset); }
+            catch (BadImageFormatException) { continue; }
+            catch (InvalidDataException) { continue; }
 
-            var kind = Classify(r.Name, raw, out byte[] payload);
-            int payloadLength = payload.Length;
-            list.Add(new ManagedResourceEntry(r.Name, kind, payloadLength, () =>
+            var kind = Classify(name, raw, out byte[] payload);
+            list.Add(new ManagedResourceEntry(name, kind, payload.Length, () =>
             {
-                using var stream = r.TryOpenStream() ?? throw new InvalidDataException("Resource stream is unavailable.");
-                if (stream.CanSeek) stream.Position = 0;
-                byte[] bytes = ReadAll(stream);
-                Classify(r.Name, bytes, out byte[] ready);
+                // A selected export can outlive the model after the user switches documents.
+                using var reader = snapshot.IsDefault ? null : new PEReader(snapshot);
+                byte[] bytes = ReadEmbedded(reader ?? pe, offset);
+                Classify(name, bytes, out byte[] ready);
                 return ready;
             }));
 
             if (kind == ManagedResourceKind.ResourcesBlob)
-                AddInnerResources(list, r.Name, raw);
+                AddInnerResources(list, name, raw);
         }
         return list;
+    }
+
+    private static byte[] ReadEmbedded(PEReader pe, long offset)
+    {
+        var directory = pe.PEHeaders.CorHeader?.ResourcesDirectory ?? default;
+        if (directory.RelativeVirtualAddress <= 0 || directory.Size < sizeof(int))
+            throw new InvalidDataException("The CLI resources directory is unavailable.");
+
+        var block = pe.GetSectionData(directory.RelativeVirtualAddress);
+        int directoryLength = Math.Min(directory.Size, block.Length);
+        if (offset < 0 || offset > directoryLength - sizeof(int))
+            throw new InvalidDataException("The resource offset lies outside the CLI resources directory.");
+
+        // Each embedded resource starts with a little-endian 32-bit byte count.
+        var reader = block.GetReader((int)offset, directoryLength - (int)offset);
+        uint length = reader.ReadUInt32();
+        if (length > MaxResourceBytes || length > reader.RemainingBytes)
+            throw new InvalidDataException("The resource length exceeds its available data or the 256 MiB limit.");
+        return reader.ReadBytes((int)length);
     }
 
     // Decide the kind and produce the ready-to-write bytes (inflating a compressed blob).
@@ -184,22 +204,5 @@ public static class ManagedResourceExtractor
             return comRva != 0;
         }
         catch { return false; }
-    }
-
-    private static byte[] ReadAll(Stream s)
-    {
-        if (s.CanSeek && s.Length - s.Position > MaxResourceBytes)
-            throw new InvalidDataException("Resource exceeds the 256 MiB safety limit.");
-        using var outMs = new MemoryStream();
-        byte[] buffer = new byte[81920];
-        int total = 0, read;
-        while ((read = s.Read(buffer, 0, buffer.Length)) > 0)
-        {
-            if (read > MaxResourceBytes - total)
-                throw new InvalidDataException("Resource exceeds the 256 MiB safety limit.");
-            outMs.Write(buffer, 0, read);
-            total += read;
-        }
-        return outMs.ToArray();
     }
 }

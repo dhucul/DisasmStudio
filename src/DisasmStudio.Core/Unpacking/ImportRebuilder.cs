@@ -1,5 +1,5 @@
 using System.Text;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.Unpacking;
 
@@ -117,7 +117,7 @@ public static class ImportRebuilder
     {
         var code = mem(stubVa, 16);
         if (code.Length < 2) return 0;
-        var dec = Iced.Intel.Decoder.Create(is64 ? 64 : 32, new ByteArrayCodeReader(code));
+        var dec = DisasmStudio.Core.Disasm.X86.Decoder.Create(is64 ? 64 : 32, new ByteArrayCodeReader(code));
         dec.IP = stubVa;
         dec.Decode(out var ins);
         if (ins.IsInvalid) return 0;
@@ -236,7 +236,7 @@ public static class ImportRebuilder
     {
         var code = mem(oepVa, 0x4000);
         if (code.Length < 16) return (0, 0);
-        var dec = Iced.Intel.Decoder.Create(is64 ? 64 : 32, new ByteArrayCodeReader(code));
+        var dec = DisasmStudio.Core.Disasm.X86.Decoder.Create(is64 ? 64 : 32, new ByteArrayCodeReader(code));
         dec.IP = oepVa;
         ulong endIp = oepVa + (ulong)code.Length;
         ulong lowest = 0; int found = 0;

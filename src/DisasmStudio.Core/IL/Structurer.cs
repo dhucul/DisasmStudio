@@ -362,7 +362,7 @@ public sealed class Structurer
     {
         if (b.Stmts.Count == 0) return ([], null);
         var last = b.Stmts[^1];
-        if (last is BranchStmt or GotoStmt or ReturnStmt or SwitchTermStmt)
+        if (last is BranchStmt or GotoStmt or IndirectGotoStmt or ReturnStmt or SwitchTermStmt)
             return (b.Stmts.Take(b.Stmts.Count - 1).ToList(), last);
         return (b.Stmts.ToList(), null);
     }

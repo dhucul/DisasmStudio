@@ -7,7 +7,7 @@ namespace DisasmStudio.Core.Analysis;
 
 /// <summary>
 /// Analysis for ARM-family raw images (ARM / Thumb / AArch64), parallel to <see cref="AnalysisEngine"/> but
-/// self-contained so the shared x86/x64 pipeline is untouched. Recursive descent over the Capstone-backed
+/// self-contained. Recursive descent over the ARM
 /// <see cref="ArmDisassembler"/> from legitimate roots (the entry, any symbols, and discovered function
 /// prologues) marks reachable instructions in a <see cref="CodeBitmap"/>; whatever it leaves unmarked is
 /// data (literal pools, tables), so the listing separates code from constants instead of decoding pool
@@ -160,14 +160,14 @@ public static class ArmAnalyzer
                 case FlowKind.Call:
                     if (ni.DirectTarget is ulong tk && image.IsExecutableVa(tk))
                     { callTargets.Add(tk); xrefs.Add(va, tk, XrefKind.Call); work.Push(tk); }
-                    if (noReturn?.IsNoReturnCall(va, ni.DirectTarget) != true) work.Push(fall);
+                    if (noReturn?.TerminatesAtCall(va, ni) != true) work.Push(fall);
                     break;
                 case FlowKind.Ret:
                 case FlowKind.IndirectJump:      // unresolved computed branch — path ends here
                 case FlowKind.Interrupt:
                     break;
                 case FlowKind.IndirectCall:
-                    if (noReturn?.IsNoReturnCall(va, null) != true) work.Push(fall);
+                    if (noReturn?.TerminatesAtCall(va, ni) != true) work.Push(fall);
                     break;
                 default:
                     work.Push(fall);             // ordinary sequential flow

@@ -76,96 +76,141 @@ public static class Demangler
 
         public string Encoding()
         {
-            string name = Name();
+            string suffix = "";
+            string name = Cur == 'N' ? Nested(out suffix)
+                : s.AsSpan(_i).StartsWith("St", StringComparison.Ordinal) ? StandardName()
+                : Unqualified();
+            if (Cur == 'I' && !Failed)
+            {
+                _subs.Add(name);
+                name += TemplateArgs();
+            }
             if (Failed) return "";
-            // A bare function type may follow (parameter list).
-            if (_i < s.Length)
-            {
-                var args = new List<string>();
-                while (_i < s.Length && !Failed) { string t = Type(); if (t.Length == 0) break; args.Add(t); }
-                if (args.Count == 1 && args[0] == "void") return name + "()";
-                if (args.Count > 0) return name + "(" + string.Join(", ", args) + ")";
-            }
-            return name;
+            if (_i == s.Length) return suffix.Length == 0 ? name : Invalid();
+            // Function template encodings include the return type before the parameter list.
+            string result = name.EndsWith('>') ? Type() + " " : "";
+            string arguments = Parameters();
+            return result + name + "(" + arguments + ")" + suffix;
         }
 
-        private string Name()
+        private string Parameters(bool insideFunctionType = false)
         {
-            return Cur switch
-            {
-                'N' => Nested(),
-                'S' => Substitution(),
-                _ => Unqualified(),
-            };
+            var args = new List<string>();
+            while (_i < s.Length && !(insideFunctionType && Cur == 'E') && !Failed)
+                args.Add(Type());
+            if (args.Count == 1 && args[0] == "void") return "";
+            if (args.Count == 0 || args.Contains("void")) return Invalid();
+            return string.Join(", ", args);
         }
 
-        private string Nested()
+        private string Invalid()
         {
-            _i++; // 'N'
-            while (Cur is 'r' or 'V' or 'K') _i++;   // cv-qualifiers on the implicit this
-            var parts = new List<string>();
-            string acc = "";
-            while (Cur != 'E' && Cur != '\0' && !Failed)
+            Failed = true;
+            return "";
+        }
+
+        private string StandardName()
+        {
+            _i += 2; // St <unqualified-name>
+            return "std::" + Unqualified();
+        }
+
+        private string Nested(out string suffix)
+        {
+            _i++; // N [cv-qualifiers] [ref-qualifier] <prefix> <name> E
+            bool restrict = Take('r'), vol = Take('V'), constant = Take('K');
+            suffix = (constant ? " const" : "") + (vol ? " volatile" : "") + (restrict ? " restrict" : "")
+                + (Take('R') ? " &" : Take('O') ? " &&" : "");
+            string prefix = "", component = "";
+            while (Cur != 'E' && _i < s.Length && !Failed)
             {
-                string comp = Cur == 'S' ? Substitution() : Cur == 'I' ? TemplateArgs() : Unqualified(parts.Count > 0 ? parts[^1] : null);
-                if (Failed) return "";
-                if (comp.StartsWith('<')) { if (parts.Count > 0) parts[^1] += comp; }   // template args attach to prev
-                else parts.Add(comp);
-                acc = string.Join("::", parts);
-                _subs.Add(acc);
+                bool substitution = Cur == 'S';
+                if (Cur == 'I')
+                {
+                    if (prefix.Length == 0) return Invalid();
+                    string args = TemplateArgs();
+                    prefix += args;
+                }
+                else
+                {
+                    component = substitution ? Substitution() : Unqualified(component);
+                    prefix = prefix.Length == 0 ? component : prefix + "::" + component;
+                }
+                // The complete function name is excluded from the substitution dictionary.
+                if (!substitution && Cur != 'E') _subs.Add(prefix);
             }
-            if (Cur == 'E') _i++;
-            return acc;
+            return prefix.Length > 0 && Take('E') ? prefix : Invalid();
+        }
+
+        private bool Take(char c)
+        {
+            if (Cur != c) return false;
+            _i++;
+            return true;
         }
 
         private string Unqualified(string? enclosingClass = null)
         {
             char c = Cur;
-            if (c == 'C' && _i + 1 < s.Length && s[_i + 1] is '1' or '2' or '3') { _i += 2; return enclosingClass ?? "{ctor}"; }
-            if (c == 'D' && _i + 1 < s.Length && s[_i + 1] is '0' or '1' or '2') { _i += 2; return "~" + (enclosingClass ?? "{dtor}"); }
-            if (char.IsDigit(c)) return SourceName();
+            if (c == 'C' && _i + 1 < s.Length && s[_i + 1] is '1' or '2' or '3') { _i += 2; return string.IsNullOrEmpty(enclosingClass) ? Invalid() : enclosingClass; }
+            if (c == 'D' && _i + 1 < s.Length && s[_i + 1] is '0' or '1' or '2') { _i += 2; return string.IsNullOrEmpty(enclosingClass) ? Invalid() : "~" + enclosingClass; }
+            if (char.IsAsciiDigit(c)) return SourceName();
             Failed = true;
             return "";
         }
 
         private string SourceName()
         {
-            int n = 0;
-            while (char.IsDigit(Cur)) { n = n * 10 + (Cur - '0'); _i++; }
-            if (n <= 0 || _i + n > s.Length) { Failed = true; return ""; }
-            string name = s.Substring(_i, n);
-            _i += n;
-            return name;
+            int digits = _i;
+            while (char.IsAsciiDigit(Cur)) _i++;
+            if (s[digits] == '0' || !int.TryParse(s.AsSpan(digits, _i - digits), out int length)
+                || length > 3L * (s.Length - _i)) return Invalid();
+            int start = _i;
+            // The encoded length counts UTF-8 bytes. The managed input is UTF-16.
+            while (length > 0 && _i < s.Length && Rune.TryGetRuneAt(s, _i, out var rune))
+            {
+                length -= rune.Utf8SequenceLength;
+                _i += rune.Utf16SequenceLength;
+            }
+            return length == 0 ? s[start.._i] : Invalid();
         }
 
         private string TemplateArgs()
         {
-            _i++; // 'I'
+            _i++; // I
             var args = new List<string>();
-            while (Cur != 'E' && Cur != '\0' && !Failed) args.Add(Type());
-            if (Cur == 'E') _i++;
-            return "<" + string.Join(", ", args) + ">";
+            while (Cur != 'E' && _i < s.Length && !Failed) args.Add(Type());
+            return args.Count > 0 && Take('E') ? "<" + string.Join(", ", args) + ">" : Invalid();
         }
 
         private string Substitution()
         {
-            _i++; // 'S'
+            _i++; // S
             switch (Cur)
             {
-                case 't': _i++; return "std::" + (char.IsDigit(Cur) || Cur is 'N' or 'S' ? Name() : Unqualified());
+                case 't': _i++; return "std";
                 case 's': _i++; return "std::string";
                 case 'a': _i++; return "std::allocator";
                 case 'b': _i++; return "std::basic_string";
                 case 'i': _i++; return "std::istream";
                 case 'o': _i++; return "std::ostream";
                 case 'd': _i++; return "std::iostream";
-                case '_': _i++; return _subs.Count > 0 ? _subs[0] : "";
-                default:
-                    int n = 0; bool any = false;
-                    while (Cur is (>= '0' and <= '9') or (>= 'A' and <= 'Z')) { int d = Cur <= '9' ? Cur - '0' : Cur - 'A' + 10; n = n * 36 + d; _i++; any = true; }
-                    if (any && Cur == '_') { _i++; int idx = n + 1; return idx < _subs.Count ? _subs[idx] : ""; }
-                    Failed = true; return "";
             }
+            int index = 0;
+            if (Cur != '_')
+            {
+                int start = _i;
+                while (Cur is (>= '0' and <= '9') or (>= 'A' and <= 'Z'))
+                {
+                    int digit = Cur <= '9' ? Cur - '0' : Cur - 'A' + 10;
+                    if ((long)index * 36 + digit >= _subs.Count) return Invalid();
+                    index = index * 36 + digit;
+                    _i++;
+                }
+                if (_i == start) return Invalid();
+                index++;
+            }
+            return Take('_') && index < _subs.Count ? _subs[index] : Invalid();
         }
 
         private string Type()
@@ -179,34 +224,80 @@ public static class Demangler
         private string TypeCore()
         {
             char c = Cur;
+            string type;
+            bool templatePrefix = false;
             switch (c)
             {
-                case 'P': _i++; return Type() + " *";
-                case 'R': _i++; return Type() + " &";
-                case 'O': _i++; return Type() + " &&";
-                case 'K': _i++; return "const " + Type();
-                case 'V': _i++; return "volatile " + Type();
-                case 'r': _i++; return Type();
-                case 'N': { string t = Nested(); _subs.Add(t); return t; }
-                case 'S': { string t = Substitution(); return t; }
-                case 'I': return TemplateArgs();
-                case 'F': return FunctionType();
+                case 'P':
+                    _i++;
+                    type = Cur == 'F' ? FunctionType(pointer: true) : Type() + " *";
+                    break;
+                case 'R': _i++; type = Type() + " &"; break;
+                case 'O': _i++; type = Type() + " &&"; break;
+                case 'K': case 'V': case 'r':
+                    _i++;
+                    string qualifier = c == 'K' ? "const" : c == 'V' ? "volatile" : "restrict";
+                    type = Qualified(Type(), qualifier);
+                    break;
+                case 'N':
+                    type = Nested(out var suffix);
+                    if (suffix.Length != 0) return Invalid();
+                    break;
+                case 'S':
+                    if (s.AsSpan(_i).StartsWith("St", StringComparison.Ordinal))
+                    {
+                        type = StandardName();
+                        templatePrefix = true;
+                        break;
+                    }
+                    type = Substitution();
+                    if (Cur != 'I') return type;
+                    type += TemplateArgs();
+                    break;
+                case 'F': type = FunctionType(pointer: false); break;
+                default:
+                    if (char.IsAsciiDigit(c))
+                    {
+                        type = SourceName();
+                        templatePrefix = true;
+                        break;
+                    }
+                    string builtin = Builtin(c);
+                    if (builtin.Length == 0) return Invalid();
+                    _i++;
+                    return builtin;
             }
-            if (char.IsDigit(c)) { string t = SourceName(); _subs.Add(t); return t; }
-            string b = Builtin(c);
-            if (b.Length > 0) { _i++; return b; }
-            Failed = true;
-            return "";
+            if (!Failed) _subs.Add(type);
+            if (!Failed && templatePrefix && Cur == 'I')
+            {
+                type += TemplateArgs();
+                if (!Failed) _subs.Add(type);
+            }
+            return type;
         }
 
-        private string FunctionType()
+        private static string Qualified(string type, string qualifier)
         {
-            _i++; // 'F'
-            var args = new List<string>();
-            string ret = Type();
-            while (Cur != 'E' && Cur != '\0' && !Failed) args.Add(Type());
-            if (Cur == 'E') _i++;
-            return $"{ret} (*)({string.Join(", ", args)})";
+            // A qualifier on a pointer belongs to its declarator, including function pointers.
+            if (type.EndsWith('*') || type.EndsWith(" const", StringComparison.Ordinal)
+                || type.EndsWith(" volatile", StringComparison.Ordinal) || type.EndsWith(" restrict", StringComparison.Ordinal))
+                return type + " " + qualifier;
+            int pointer = type.IndexOf(" (*", StringComparison.Ordinal);
+            if (pointer >= 0 && type.EndsWith(')')) return type.Insert(pointer + 3, " " + qualifier);
+            return qualifier + " " + type;
+        }
+
+        private string FunctionType(bool pointer)
+        {
+            _i++; // F <return-type> <parameter-types> E
+            string result = Type();
+            string args = Parameters(insideFunctionType: true);
+            if (!Take('E') || Failed) return Invalid();
+            string parameters = "(" + args + ")";
+            string type = result + " " + parameters;
+            if (!pointer) return type;
+            _subs.Add(type); // the function type precedes the pointer type in the dictionary
+            return result + " (*)" + parameters;
         }
 
         private static string Builtin(char c) => c switch

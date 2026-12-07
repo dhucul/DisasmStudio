@@ -8,7 +8,7 @@
     <UseWPF>true</UseWPF>
     <PlatformTarget>x64</PlatformTarget>
     <AssemblyName>DisasmStudio</AssemblyName>
-    <Version>2.38.15</Version>
+    <Version>2.38.17</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>DisasmStudio.ico</ApplicationIcon>
   </PropertyGroup>
@@ -24,14 +24,14 @@
     <ProjectReference Include="..\DisasmStudio.Managed\DisasmStudio.Managed.csproj" />
     <!-- IPC contract with the out-of-process managed-debug host. -->
     <ProjectReference Include="..\DisasmStudio.ManagedDebug\DisasmStudio.ManagedDebug.csproj" />
-    <!-- Build the host alongside the app (separate process, own ClrDebug/dbgshim deps) but don't link it.
+    <!-- Build the host alongside the app (separate process, own Microsoft DbgShim dependency) but don't link it.
          At runtime it is located next to the app (deploy) or in its sibling bin folder (dev) — see
          ManagedDebugHostLocator. Phase 5 adds the per-RID (win-x86/win-x64) publish + copy for release. -->
     <ProjectReference Include="..\DisasmStudio.ManagedDbgHost\DisasmStudio.ManagedDbgHost.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
   <!--
-    Copy the COMPLETE managed-debug host (exe + its .dll + ClrDebug + the dbgshim runtimes + deps.json) next to
+    Copy the COMPLETE managed-debug host (exe + its .dll + the dbgshim runtimes + deps.json) next to
     the app under mdbghost/win-{arch}/ — where ManagedDebugHostLocator looks first. The bare ProjectReference
     above only drops the apphost stub (no deps), which can't run ("application to execute does not exist"), so
     Run appeared to do nothing. The x64 host is the normal build output and is always copied.
@@ -45,9 +45,13 @@
   <Target Name="CopyManagedDbgHost" AfterTargets="Build">
     <ItemGroup>
       <_MdbgHostX64 Include="..\DisasmStudio.ManagedDbgHost\bin\$(Configuration)\net10.0\**\*.*"
-                    Exclude="..\DisasmStudio.ManagedDbgHost\bin\$(Configuration)\net10.0\win-x86\**\*.*" />
+                    Exclude="..\DisasmStudio.ManagedDbgHost\bin\$(Configuration)\net10.0\win-*\**\*.*" />
       <_MdbgHostX86 Include="..\DisasmStudio.ManagedDbgHost\bin\$(Configuration)\net10.0\win-x86\publish\**\*.*" />
+      <_MdbgHostX64 Remove="@(_MdbgHostX64)" Condition="'%(_MdbgHostX64.Filename)%(_MdbgHostX64.Extension)' == 'ClrDebug.dll'" />
+      <_MdbgHostX86 Remove="@(_MdbgHostX86)" Condition="'%(_MdbgHostX86.Filename)%(_MdbgHostX86.Extension)' == 'ClrDebug.dll'" />
     </ItemGroup>
+    <!-- Incremental builds may still contain the retired wrapper from a previous version. -->
+    <Delete Files="$(OutDir)mdbghost\win-x64\ClrDebug.dll;$(OutDir)mdbghost\win-x86\ClrDebug.dll" />
     <Copy SourceFiles="@(_MdbgHostX64)"
           DestinationFiles="@(_MdbgHostX64->'$(OutDir)mdbghost\win-x64\%(RecursiveDir)%(Filename)%(Extension)')"
           SkipUnchangedFiles="true" />
@@ -68,7 +72,10 @@
     <ItemGroup>
       <_MdbgPubX64 Include="..\DisasmStudio.ManagedDbgHost\bin\$(Configuration)\net10.0\win-x64\publish\**\*.*" />
       <_MdbgPubX86 Include="..\DisasmStudio.ManagedDbgHost\bin\$(Configuration)\net10.0\win-x86\publish\**\*.*" />
+      <_MdbgPubX64 Remove="@(_MdbgPubX64)" Condition="'%(_MdbgPubX64.Filename)%(_MdbgPubX64.Extension)' == 'ClrDebug.dll'" />
+      <_MdbgPubX86 Remove="@(_MdbgPubX86)" Condition="'%(_MdbgPubX86.Filename)%(_MdbgPubX86.Extension)' == 'ClrDebug.dll'" />
     </ItemGroup>
+    <Delete Files="$(PublishDir)mdbghost\win-x64\ClrDebug.dll;$(PublishDir)mdbghost\win-x86\ClrDebug.dll" />
     <Copy SourceFiles="@(_MdbgPubX64)"
           DestinationFiles="@(_MdbgPubX64->'$(PublishDir)mdbghost\win-x64\%(RecursiveDir)%(Filename)%(Extension)')"
           SkipUnchangedFiles="true"

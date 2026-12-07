@@ -1,14 +1,13 @@
 using System.Diagnostics;
+using Microsoft.Win32.SafeHandles;
 using System.IO;
 using System.Runtime.InteropServices;
-using ClrDebug;
 using DisasmStudio.ManagedDebug;
-using static ClrDebug.Extensions;
 
 namespace DisasmStudio.ManagedDbgHost;
 
 /// <summary>
-/// The out-of-process managed (.NET Core/5+) debugger: drives ICorDebug (via ClrDebug + dbgshim) for one
+/// The out-of-process managed debugger drives ICorDebug for one
 /// target process and turns callbacks into <see cref="MdbgEvent"/>s. Launches suspended, registers for
 /// runtime startup, attaches, arms source-level breakpoints (method token + IL offset) as modules load, and
 /// on a stop reports the managed call stack (module + token + IL offset per frame) so the app can map each
@@ -17,35 +16,35 @@ namespace DisasmStudio.ManagedDbgHost;
 internal sealed class ManagedDebugEngine
 {
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CloseHandle(IntPtr handle);
-    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
-    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool TerminateProcess(IntPtr process, uint exitCode);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool TerminateProcess(SafeProcessHandle process, uint exitCode);
     private const uint ProcessTerminate = 0x0001;
     private readonly Action<MdbgEvent> _emit;
-    private readonly DbgShim _dbgshim;
-
-    private CorDebug? _cordebug;
-    private CorDebugProcess? _process;
-    private CorDebugManagedCallback? _cb;
+    private ICorDebug? _cordebug; // Retain the debugger and its callback for the lifetime of this host process.
+    private ICorDebugController? _process;
+    private ManagedDebugCallback? _callback;
     private Process? _osProc;
+    private SafeProcessHandle? _terminateHandle;
+    private readonly TaskCompletionSource<Process?> _targetReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _exiting;
     private int _pid;
 
     private readonly object _gate = new();
     private readonly ManualResetEvent _lifecycleRequested = new(false);
     private volatile bool _stopRequested;
-    private CorDebugController? _stoppedController;   // non-null while the target is stopped
+    private ICorDebugController? _stoppedController;   // non-null while the target is stopped
     private long _stopGeneration;
-    private CorDebugThread? _stoppedThread;
+    private ICorDebugThread? _stoppedThread;
 
-    private readonly Dictionary<string, CorDebugModule> _modules = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<object, MetaDataImport> _metadataImports = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<string, ICorDebugModule> _modules = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<ICorDebugModule, IMetaDataImport> _metadataImports = new(ReferenceEqualityComparer.Instance);
     private readonly List<BpLoc> _pending = [];                          // breakpoints not yet armed (module not loaded)
-    private readonly Dictionary<int, CorDebugFunctionBreakpoint> _armed = [];   // id -> live breakpoint
+    private readonly Dictionary<int, ICorDebugFunctionBreakpoint> _armed = [];   // id -> live breakpoint
     private readonly HashSet<int> _cancelledBpIds = [];
 
     public ManagedDebugEngine(Action<MdbgEvent> emit)
     {
         _emit = emit;
-        _dbgshim = new DbgShim(NativeLibrary.Load(DbgShimResolver.Resolve()));
     }
 
     // ---- lifecycle ----
@@ -60,10 +59,10 @@ internal sealed class ManagedDebugEngine
 
         if (framework) { LaunchFramework(target, cmdline, workdir); return; }
 
-        CreateProcessForLaunchResult proc;
+        (int ProcessId, nint ResumeHandle) proc;
         try
         {
-            proc = _dbgshim.CreateProcessForLaunch(cmdline, bSuspendProcess: true, IntPtr.Zero, workdir);
+            proc = DbgShim.CreateSuspended(cmdline, workdir);
         }
         catch (Exception ex) when (ex.HResult == unchecked((int)0x800702E4)   // ERROR_ELEVATION_REQUIRED
                                    || (ex.Message?.Contains("0x800702E4", StringComparison.OrdinalIgnoreCase) ?? false))
@@ -73,37 +72,43 @@ internal sealed class ManagedDebugEngine
             _emit(new MdbgEvent { Ev = Mdbg.Error, Message = "ELEVATION_REQUIRED" });
             return;
         }
-        _pid = proc.ProcessId;
-        try { _osProc = Process.GetProcessById(_pid); } catch { /* best-effort for exit code */ }
+        RememberTarget(proc.ProcessId);
         if (_stopRequested)
         {
-            _dbgshim.CloseResumeHandle(proc.ResumeHandle);
-            KillTarget();
+            try { Marshal.ThrowExceptionForHR(DbgShim.CloseResumeHandle(proc.ResumeHandle)); }
+            finally { KillTarget(); }
             return;
         }
         if (_detachRequested)
         {
-            try { _dbgshim.ResumeProcess(proc.ResumeHandle); }
-            finally { _dbgshim.CloseResumeHandle(proc.ResumeHandle); }
+            try { Marshal.ThrowExceptionForHR(DbgShim.ResumeProcess(proc.ResumeHandle)); }
+            finally { Marshal.ThrowExceptionForHR(DbgShim.CloseResumeHandle(proc.ResumeHandle)); }
             return;
         }
 
-        CorDebug? cordebug = null;
-        HRESULT hr = HRESULT.E_FAIL;
-        var ready = new AutoResetEvent(false);
-        IntPtr token = IntPtr.Zero;
+        ICorDebug? cordebug = null;
+        int startupResult = unchecked((int)0x80004005);
+        Exception? callbackError = null;
+        using var ready = new AutoResetEvent(false);
+        DbgShim.StartupCallback startup = (pointer, _, result) =>
+        {
+            startupResult = result;
+            try
+            {
+                if (pointer != 0 && result == 0)
+                    cordebug = (ICorDebug)Marshal.GetObjectForIUnknown(pointer);
+            }
+            catch (Exception ex) { callbackError = ex; }
+            finally { ready.Set(); }
+        };
+        nint token = 0;
         try
         {
             try
             {
                 // Register before resuming so the CLR can't finish starting before we're listening.
-                token = _dbgshim.RegisterForRuntimeStartup(proc.ProcessId, (pCordb, parameter, callbackHr) =>
-                {
-                    cordebug = pCordb;
-                    hr = callbackHr;
-                    ready.Set();
-                });
-                _dbgshim.ResumeProcess(proc.ResumeHandle);
+                Marshal.ThrowExceptionForHR(DbgShim.RegisterForRuntimeStartup(proc.ProcessId, startup, 0, out token));
+                Marshal.ThrowExceptionForHR(DbgShim.ResumeProcess(proc.ResumeHandle));
                 int wait = WaitHandle.WaitAny([ready, _lifecycleRequested], TimeSpan.FromSeconds(30));
                 if (wait == WaitHandle.WaitTimeout)
                     throw new TimeoutException("the target's .NET (Core/5+) runtime did not start within 30s — is it a supported .NET Core app?");
@@ -115,11 +120,18 @@ internal sealed class ManagedDebugEngine
             }
             finally
             {
-                if (token != IntPtr.Zero) _dbgshim.UnregisterForRuntimeStartup(token);
-                _dbgshim.CloseResumeHandle(proc.ResumeHandle);
+                try
+                {
+                    if (token != 0) Marshal.ThrowExceptionForHR(DbgShim.UnregisterForRuntimeStartup(token));
+                }
+                finally
+                {
+                    GC.KeepAlive(startup);
+                    Marshal.ThrowExceptionForHR(DbgShim.CloseResumeHandle(proc.ResumeHandle));
+                }
             }
-            if (cordebug is null || hr != HRESULT.S_OK)
-                throw new InvalidOperationException($"runtime startup failed (hr={hr}). Is the target a .NET Core/5+ app matching this host's bitness?");
+            if (cordebug is null || startupResult != 0)
+                throw new InvalidOperationException($"runtime startup failed (hr=0x{startupResult:X8}). Is the target a .NET Core/5+ app matching this host's bitness?", callbackError);
         }
         catch
         {
@@ -131,11 +143,9 @@ internal sealed class ManagedDebugEngine
         if (_detachRequested) return;   // target was resumed, but the user cancelled attachment
         try
         {
-            _cordebug = cordebug;
-            _cb = BuildCallback();
-            cordebug.Initialize();
-            cordebug.SetManagedHandler(_cb);
-            _process = cordebug.DebugActiveProcess(proc.ProcessId, false);
+            InitializeDebugger(cordebug);
+            cordebug.DebugActiveProcess(proc.ProcessId, false, out var process);
+            _process = (ICorDebugController)process;
         }
         catch
         {
@@ -158,9 +168,6 @@ internal sealed class ManagedDebugEngine
         _emit(new MdbgEvent { Ev = Mdbg.Launched, Pid = _pid });
     }
 
-    // CLSID_CLRDebuggingLegacy — ICLRRuntimeInfo.GetInterface(this, IID_ICorDebug) yields the desktop CLR's ICorDebug.
-    private static readonly Guid CLSID_CLRDebuggingLegacy = new("DF8395B5-A4BA-450B-A77C-A9A47762C520");
-
     /// <summary>Launch a .NET Framework (desktop CLR) target. dbgshim/CoreCLR can't debug it, so obtain ICorDebug
     /// from the OS desktop runtime via ICLRMetaHost, then launch + attach in one step with ICorDebug.CreateProcess
     /// (the desktop CLR does not use dbgshim's runtime-startup notification). Everything after this — module loads,
@@ -168,48 +175,22 @@ internal sealed class ManagedDebugEngine
     private void LaunchFramework(string target, string cmdline, string workdir)
     {
         if (_stopRequested) return;
-        CorDebug cordebug;
+        ICorDebug cordebug;
         string version = "v4.0.30319";
         try
         {
-            var metahost = CLRCreateInstance().CLRMetaHost;
-            // Prefer the CLR version the target was built against (e.g. v2.0.50727 for a genuine 2.0/3.5 app), but
-            // fall back to v4 when that runtime isn't installed: on modern Windows CLR v2 is usually absent and a
-            // 2.0/3.5 exe rolls forward onto v4, so v4 is the ICorDebug that matches the process it actually becomes.
-            string built = "v4.0.30319";
-            try { var v = metahost.GetVersionFromFile(target); if (!string.IsNullOrEmpty(v)) built = v!; } catch { }
-            CLRRuntimeInfo runtimeInfo;
-            try { version = built; runtimeInfo = new CLRRuntimeInfo((ICLRRuntimeInfo)metahost.GetRuntime(built, typeof(ICLRRuntimeInfo).GUID)); }
-            catch when (built != "v4.0.30319")
-            { version = "v4.0.30319"; runtimeInfo = new CLRRuntimeInfo((ICLRRuntimeInfo)metahost.GetRuntime(version, typeof(ICLRRuntimeInfo).GUID)); }
-            cordebug = new CorDebug((ICorDebug)runtimeInfo.GetInterface(CLSID_CLRDebuggingLegacy, typeof(ICorDebug).GUID));
+            cordebug = CorDebugApi.CreateDesktopDebugger(target, ref version);
         }
         catch (Exception ex)
         {
             throw new InvalidOperationException($"could not initialize the .NET Framework debugger (desktop CLR {version}): " + ex.Message);
         }
 
-        _cordebug = cordebug;
-        _cb = BuildCallback();
-        cordebug.Initialize();
-        cordebug.SetManagedHandler(_cb);
-
-        var si = new STARTUPINFOW { cb = Marshal.SizeOf<STARTUPINFOW>() };
-        PROCESS_INFORMATION pi = default;
+        InitializeDebugger(cordebug);
+        ProcessInformation pi = default;
         try
         {
-            _process = cordebug.CreateProcess(
-                lpApplicationName: target,
-                lpCommandLine: cmdline,
-                lpProcessAttributes: default,
-                lpThreadAttributes: default,
-                bInheritHandles: false,
-                dwCreationFlags: default,        // inherit the host's console (or lack of one) — matches the Core path
-                lpEnvironment: IntPtr.Zero,
-                lpCurrentDirectory: workdir,
-                lpStartupInfo: si,
-                lpProcessInformation: ref pi,
-                debuggingFlags: CorDebugCreateProcessFlags.DEBUG_NO_SPECIAL_OPTIONS);
+            _process = (ICorDebugController)CorDebugApi.LaunchDesktop(cordebug, target, cmdline, workdir, ref pi);
         }
         catch (Exception ex) when (ex.HResult == unchecked((int)0x800702E4)   // ERROR_ELEVATION_REQUIRED
                                    || (ex.Message?.Contains("0x800702E4", StringComparison.OrdinalIgnoreCase) ?? false))
@@ -219,12 +200,11 @@ internal sealed class ManagedDebugEngine
         }
         finally
         {
-            if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
-            if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+            if (pi.ThreadHandle != 0) CloseHandle(pi.ThreadHandle);
+            if (pi.ProcessHandle != 0) CloseHandle(pi.ProcessHandle);
         }
 
-        _pid = _process.Id;
-        try { _osProc = Process.GetProcessById(_pid); } catch { /* best-effort for exit code */ }
+        RememberTarget(pi.ProcessId);
         if (_stopRequested)
         {
             try { _process.Terminate(0); } catch { }
@@ -240,27 +220,18 @@ internal sealed class ManagedDebugEngine
         _emit(new MdbgEvent { Ev = Mdbg.Launched, Pid = _pid });
     }
 
-    private CorDebugManagedCallback BuildCallback()
+    private void InitializeDebugger(ICorDebug debugger)
     {
-        var cb = new CorDebugManagedCallback();
-        cb.OnLoadModule += (_, e) => Guard(() => OnModule(e));
-        cb.OnBreakpoint += (_, e) => Guard(() => OnStop(e, e.Thread, Mdbg.ReasonBreakpoint));
-        cb.OnStepComplete += (_, e) => Guard(() => OnStop(e, e.Thread, Mdbg.ReasonStep));
-        cb.OnException2 += (_, e) => Guard(() => OnException2(e));
-        cb.OnExitProcess += (_, _) => Guard(OnExit);
-        // Single continue point: resume unless a specific handler asked to stay stopped (Continue=false).
-        cb.OnAnyEvent += (_, e) =>
-        {
-            if (e.Kind == CorDebugManagedCallbackKind.ExitProcess) return;   // process gone — never continue
-            if (e.Continue) SafeContinue(e.Controller);
-        };
-        return cb;
+        _cordebug = debugger;
+        _callback = new ManagedDebugCallback(OnModule, OnStop, OnExit,
+            message => _emit(new MdbgEvent { Ev = Mdbg.Error, Message = message }));
+        debugger.Initialize();
+        debugger.SetManagedHandler(_callback);
     }
 
-    private void OnModule(LoadModuleCorDebugManagedCallbackEventArgs e)
+    private void OnModule(ICorDebugModule module)
     {
-        var module = e.Module;
-        string full = module.Name;
+        string full = CorDebugApi.ModuleName(module);
         string name = Path.GetFileName(full);
 
         // Publish the module AND take-and-clear its pending breakpoints in ONE critical section, so a concurrent
@@ -275,26 +246,26 @@ internal sealed class ManagedDebugEngine
         }
         // Mark the target's own modules as "my code" and the framework as not — so JMC stepping steps into the
         // user's methods and steps over Console.WriteLine etc.
-        try { module.SetJMCStatus(IsUserModule(full, name), 0, []); } catch { }
+        try { ((ICorDebugModule2)module).SetJmcStatus(IsUserModule(full, name), 0, 0); } catch { }
         _emit(new MdbgEvent { Ev = Mdbg.ModuleLoaded, Module = name, Path = full });
         foreach (var bp in toArm) TryArm(module, bp);
     }
 
-    private bool TryArm(CorDebugModule module, BpLoc bp)
+    private bool TryArm(ICorDebugModule module, BpLoc bp)
     {
         try
         {
-            var func = module.GetFunctionFromToken(new mdMethodDef(bp.Token));
-            var code = func.ILCode;
-            var fbp = code.CreateBreakpoint(bp.IlOffset);
+            module.GetFunctionFromToken(bp.Token, out var function);
+            function.GetIlCode(out var code);
+            code.CreateBreakpoint(bp.IlOffset, out var fbp);
             lock (_gate)
             {
                 if (_cancelledBpIds.Remove(bp.Id))
                 {
-                    try { fbp.Raw.Activate(false); } catch { }
+                    try { fbp.Activate(false); } catch { }
                     return false;
                 }
-                if (_armed.Remove(bp.Id, out var old)) { try { old.Raw.Activate(false); } catch { } }   // id reused → drop the old bp
+                if (_armed.Remove(bp.Id, out var old)) { try { old.Activate(false); } catch { } }   // id reused → drop the old bp
                 _armed[bp.Id] = fbp;
             }
             return true;
@@ -306,22 +277,11 @@ internal sealed class ManagedDebugEngine
         }
     }
 
-    // Shared stop handler: capture the stopped controller/thread, ask to stay stopped, and report the stack.
-    private void OnStop(CorDebugManagedCallbackEventArgs baseArgs, CorDebugThread thread, string reason)
+    private void OnStop(ICorDebugController controller, ICorDebugThread thread, string reason)
     {
-        lock (_gate) { _stoppedController = baseArgs.Controller; _stoppedThread = thread; _stopGeneration++; }
-        baseArgs.Continue = false;                       // stay stopped; OnAnyEvent won't resume
-        _emit(BuildStopped(thread, reason));
-    }
-
-    private void OnException2(Exception2CorDebugManagedCallbackEventArgs e)
-    {
-        // Only surface an UNHANDLED (fatal) managed exception as a stop; first-chance/handled ones keep running.
-        if (e.EventType != CorDebugExceptionCallbackType.DEBUG_EXCEPTION_UNHANDLED) return;
-        string? detail = DescribeException(e.Thread);   // "Type: message" so the stop says WHAT, not just a token
-        lock (_gate) { _stoppedController = e.Controller; _stoppedThread = e.Thread; _stopGeneration++; }
-        e.Continue = false;
-        _emit(BuildStopped(e.Thread, Mdbg.ReasonException, detail));
+        string? detail = reason == Mdbg.ReasonException ? DescribeException(thread) : null;
+        lock (_gate) { _stoppedController = controller; _stoppedThread = thread; _stopGeneration++; }
+        _emit(BuildStopped(thread, reason, detail));
     }
 
     // ---- exception detail (read the in-flight managed exception's type + message) ----
@@ -330,16 +290,18 @@ internal sealed class ManagedDebugEngine
     /// exception-stop display — so the user sees e.g. "System.IO.FileNotFoundException: …" instead of a bare
     /// method token. Reads the exception object's exact type from its own module's metadata and walks the base
     /// chain to read System.Exception's private <c>_message</c>. Any failure degrades to the type name, then null.</summary>
-    private string? DescribeException(CorDebugThread thread)
+    private string? DescribeException(ICorDebugThread thread)
     {
-        CorDebugObjectValue? ex = TryGetExceptionObject(thread);
+        ICorDebugObjectValue? ex = TryGetExceptionObject(thread);
         if (ex is null) return null;
 
         string? type = null;
         try
         {
-            var cls = ex.Class;
-            type = ImportOf(cls.Module).GetTypeDefProps(cls.Token).szTypeDef;
+            ex.GetClass(out var cls);
+            cls.GetModule(out var module);
+            cls.GetToken(out int token);
+            type = CorDebugApi.TypeName(ImportOf(module), token);
         }
         catch { }
 
@@ -350,81 +312,122 @@ internal sealed class ManagedDebugEngine
         return string.IsNullOrEmpty(message) ? type : $"{type}: {message}";
     }
 
-    private static CorDebugObjectValue? TryGetExceptionObject(CorDebugThread thread)
+    private static ICorDebugObjectValue? TryGetExceptionObject(ICorDebugThread thread)
     {
         try
         {
-            CorDebugValue v = thread.CurrentException;   // in-flight exception during an exception callback
-            if (v is null) return null;
-            if (v is CorDebugReferenceValue r) { if (r.IsNull) return null; v = r.Dereference(); }
-            return v as CorDebugObjectValue;
+            thread.GetCurrentException(out var value);
+            return Dereference(value) as ICorDebugObjectValue;
         }
         catch { return null; }
     }
 
     /// <summary>Read System.Exception._message off the object. It's declared on System.Exception (mscorlib /
     /// CoreLib), so walk the exact-type base chain — each level carries its own module — until one declares it.</summary>
-    private string? ReadExceptionMessage(CorDebugObjectValue ex)
+    private string? ReadExceptionMessage(ICorDebugObjectValue ex)
     {
-        CorDebugType? t; try { t = ex.ExactType; } catch { return null; }
+        ((ICorDebugValue2)ex).GetExactType(out var exactType);
+        ICorDebugType? t = exactType;
         for (; t is not null; t = SafeBase(t))
         {
-            CorDebugClass cls;
-            try { cls = t.Class; } catch { break; }
-            MetaDataImport mdi;
-            try { mdi = ImportOf(cls.Module); } catch { continue; }
-            int field = FindField(mdi, cls.Token, "_message");
+            ICorDebugClass cls;
+            try { t.GetClass(out cls); } catch { break; }
+            int field;
+            try
+            {
+                cls.GetModule(out var module);
+                cls.GetToken(out int token);
+                field = FindField(ImportOf(module), token, "_message");
+            }
+            catch { continue; }
             if (field == 0) continue;
-            try { return ReadString(ex.GetFieldValue(cls.Raw, new mdFieldDef(field))); }
-            catch { return null; }
+            ex.GetFieldValue(cls, field, out var value);
+            return Dereference(value) is ICorDebugStringValue text ? ReadCorString(text) : null;
         }
         return null;
     }
 
-    private static CorDebugType? SafeBase(CorDebugType t) { try { return t.Base; } catch { return null; } }
-
-    private MetaDataImport ImportOf(CorDebugModule module)
+    private static ICorDebugType? SafeBase(ICorDebugType type)
     {
-        object key = module.Raw;
+        try { type.GetBase(out var parent); return parent; }
+        catch { return null; }
+    }
+
+    private IMetaDataImport ImportOf(ICorDebugModule module)
+    {
         lock (_gate)
         {
-            if (_metadataImports.TryGetValue(key, out var existing)) return existing;
-            var created = new MetaDataImport((IMetaDataImport)module.GetMetaDataInterface(typeof(IMetaDataImport).GUID));
-            _metadataImports[key] = created;
-            return created;
+            if (_metadataImports.TryGetValue(module, out var existing)) return existing;
+            module.GetMetaDataInterface(typeof(IMetaDataImport).GUID, out object metadata);
+            var import = (IMetaDataImport)metadata;
+            _metadataImports[module] = import;
+            return import;
         }
     }
 
     /// <summary>Token of the named field declared directly on <paramref name="td"/>, or 0 if it has none.</summary>
-    private static int FindField(MetaDataImport mdi, mdTypeDef td, string name)
+    private static int FindField(IMetaDataImport metadata, int type, string name)
     {
-        IntPtr en = IntPtr.Zero;
-        var buf = new mdFieldDef[1];
+        nint handle = 0;
         try
         {
-            if (mdi.TryEnumFieldsWithName(ref en, td, name, buf, out int n) == HRESULT.S_OK && n > 0)
-                return (int)buf[0].Value;
+            metadata.EnumFieldsWithName(ref handle, type, name, out int field, 1, out uint count);
+            return count == 1 ? field : 0;
         }
-        catch { }
-        finally { if (en != IntPtr.Zero) try { mdi.CloseEnum(en); } catch { } }
-        return 0;
+        finally { if (handle != 0) metadata.CloseEnum(handle); }
     }
 
-    private static string? ReadString(CorDebugValue v)
+    private static ICorDebugValue? Dereference(ICorDebugValue? value)
     {
+        if (value is not ICorDebugReferenceValue reference) return value;
+        reference.IsNull(out bool isNull);
+        if (isNull) return null;
+        reference.Dereference(out var target);
+        return target;
+    }
+
+    private void RememberTarget(int pid)
+    {
+        _pid = pid;
         try
         {
-            if (v is CorDebugReferenceValue r) { if (r.IsNull) return null; v = r.Dereference(); }
-            if (v is CorDebugStringValue s) return ReadCorString(s);
+            _osProc = Process.GetProcessById(pid);
+            _ = _osProc.SafeHandle; // Hold the original process identity through its exit notification.
         }
-        catch { }
-        return null;
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            _osProc?.Dispose();
+            _osProc = null;
+        }
+        // Acquire fallback rights while the launched process is known. Looking up a PID
+        // during teardown could select a different process that has since reused it.
+        if (_osProc is null) _terminateHandle = OpenProcess(ProcessTerminate, false, pid);
+        _targetReady.TrySetResult(_osProc);
     }
 
     private void OnExit()
     {
-        int code = 0;
-        try { if (_osProc is { HasExited: true }) code = _osProc.ExitCode; } catch { }   // best-effort, never block
+        if (Interlocked.Exchange(ref _exiting, 1) == 0) _ = PublishExitAsync();
+    }
+
+    private async Task PublishExitAsync()
+    {
+        int code = -1;
+        // CLR exit notification can precede process termination. Return from the callback
+        // so the runtime can finish exiting before reading the OS process's exit code.
+        var target = await _targetReady.Task.ConfigureAwait(false);
+        if (target is not null)
+        {
+            try
+            {
+                await target.WaitForExitAsync().ConfigureAwait(false);
+                code = target.ExitCode;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                _emit(new MdbgEvent { Ev = Mdbg.Error, Message = "Could not read the exit code: " + ex.Message });
+            }
+        }
         _emit(new MdbgEvent { Ev = Mdbg.Exited, Code = code });
     }
 
@@ -434,17 +437,16 @@ internal sealed class ManagedDebugEngine
 
     public void Step(string kind, int[]? range) => ResumeStopped(thread =>
     {
-        var stepper = thread.CreateStepper();
+        thread.CreateStepper(out var stepper);
         try
         {
-            try { stepper.SetJMC(true); } catch { }
-            try { stepper.SetUnmappedStopMask(CorDebugUnmappedStop.STOP_NONE); } catch { }
+            try { ((ICorDebugStepper2)stepper).SetJmc(true); } catch { }
+            try { stepper.SetUnmappedStopMask(0); } catch { } // STOP_NONE
             if (kind == Mdbg.StepOut) stepper.StepOut();
             else if (range is { Length: 2 } && range[1] > range[0])
             {
-                stepper.SetRangeIL(true);
-                stepper.StepRange(kind == Mdbg.StepInto,
-                    [new COR_DEBUG_STEP_RANGE { startOffset = range[0], endOffset = range[1] }], 1);
+                stepper.SetRangeIl(true);
+                stepper.StepRange(kind == Mdbg.StepInto, new StepRange(range[0], range[1]), 1);
             }
             else stepper.Step(kind == Mdbg.StepInto);
             return () => { try { stepper.Deactivate(); } catch { } };
@@ -452,9 +454,9 @@ internal sealed class ManagedDebugEngine
         catch { try { stepper.Deactivate(); } catch { } throw; }
     });
 
-    private void ResumeStopped(Func<CorDebugThread, Action>? prepareStep)
+    private void ResumeStopped(Func<ICorDebugThread, Action>? prepareStep)
     {
-        CorDebugController? controller; CorDebugThread? thread; long generation;
+        ICorDebugController? controller; ICorDebugThread? thread; long generation;
         lock (_gate)
         {
             controller = _stoppedController; thread = _stoppedThread; generation = _stopGeneration;
@@ -506,8 +508,13 @@ internal sealed class ManagedDebugEngine
         try
         {
             p.Stop(0);   // synchronous async-break (adds one to the stop count; balanced by the next Go/Continue)
-            CorDebugThread? thread = null;
-            try { thread = p.Threads.FirstOrDefault(); } catch { }
+            ICorDebugThread? thread = null;
+            try
+            {
+                p.EnumerateThreads(out var threads);
+                thread = CorDebugApi.Enumerate<ICorDebugThread>(threads.Next).FirstOrDefault();
+            }
+            catch { }
             bool own;
             lock (_gate)
             {
@@ -524,7 +531,7 @@ internal sealed class ManagedDebugEngine
 
     public void SetBreakpoint(BpLoc bp)
     {
-        CorDebugModule? module;
+        ICorDebugModule? module;
         lock (_gate)
         {
             _cancelledBpIds.Remove(bp.Id);
@@ -537,20 +544,21 @@ internal sealed class ManagedDebugEngine
 
     public void RemoveBreakpoint(int id)
     {
-        CorDebugFunctionBreakpoint? fbp;
+        ICorDebugFunctionBreakpoint? fbp;
         lock (_gate)
         {
             _cancelledBpIds.Add(id);
             _pending.RemoveAll(b => b.Id == id);
             _armed.Remove(id, out fbp);
         }
-        try { fbp?.Raw.Activate(false); } catch { }
+        try { fbp?.Activate(false); } catch { }
     }
 
     private volatile bool _detachRequested;   // user asked to detach — never terminate the debuggee, even at Quit
 
     public void Stop()
     {
+        if (Volatile.Read(ref _exiting) != 0) return;
         // A Detach can race the launch (before _process exists) and be dropped; the flag makes the subsequent
         // Quit → Stop honor it — detach, don't terminate the debuggee the user asked to keep running.
         if (_detachRequested) { _lifecycleRequested.Set(); try { _process?.Stop(0); } catch { } try { _process?.Detach(); } catch { } return; }
@@ -574,24 +582,31 @@ internal sealed class ManagedDebugEngine
     /// (so <see cref="_process"/> is null and Terminate/Detach are no-ops).</summary>
     private void KillTarget()
     {
-        try { if (_osProc is { HasExited: false }) { _osProc.Kill(); return; } } catch { }
+        if (Volatile.Read(ref _exiting) != 0) return;
         if (_pid == 0) return;
-        IntPtr process = OpenProcess(ProcessTerminate, false, _pid);
-        if (process == IntPtr.Zero) return;
-        try { TerminateProcess(process, 1); }
-        finally { CloseHandle(process); }
+        var handle = _osProc?.SafeHandle ?? _terminateHandle;
+        if (handle is null || handle.IsInvalid)
+        {
+            _emit(new MdbgEvent { Ev = Mdbg.Error, Message = "No retained handle is available to stop the launched process." });
+            return;
+        }
+        if (_osProc?.HasExited == true) return;
+        if (!TerminateProcess(handle, 1))
+            _emit(new MdbgEvent { Ev = Mdbg.Error, Message = $"Could not stop the launched process (Win32 error {Marshal.GetLastWin32Error()})." });
     }
 
     // ---- stack / locals snapshot ----
 
-    private MdbgEvent BuildStopped(CorDebugThread thread, string reason, string? detail = null)
+    private MdbgEvent BuildStopped(ICorDebugThread thread, string reason, string? detail = null)
     {
         var frames = new List<MdbgFrame>();
         try
         {
-            foreach (var chain in thread.Chains)
+            thread.EnumerateChains(out var chains);
+            foreach (var chain in CorDebugApi.Enumerate<ICorDebugChain>(chains.Next))
             {
-                foreach (var f in chain.Frames)
+                chain.EnumerateFrames(out var chainFrames);
+                foreach (var f in CorDebugApi.Enumerate<ICorDebugFrame>(chainFrames.Next))
                 {
                     int tok = SafeToken(f);
                     if (tok == 0) continue;                       // internal/native frame with no method token
@@ -608,82 +623,104 @@ internal sealed class ManagedDebugEngine
         MdbgLocal[]? locals = null;
         try { locals = ReadLocals(thread); } catch { }
 
+        int threadId = 0;
+        try { thread.GetId(out threadId); } catch { }
         return new MdbgEvent
         {
             Ev = Mdbg.Stopped,
             Reason = reason,
-            Thread = thread.Id,
+            Thread = threadId,
             Frames = frames.ToArray(),
             Locals = locals,
             Message = detail,   // exception "Type: message" on an exception stop; null otherwise
         };
     }
 
-    private static int SafeToken(CorDebugFrame f)
+    private static int SafeToken(ICorDebugFrame f)
     {
-        try { return (int)f.FunctionToken.Value; } catch { return 0; }
+        try { f.GetFunctionToken(out int token); return token; } catch { return 0; }
     }
 
-    private static string SafeModuleName(CorDebugFrame f)
-    {
-        try { return Path.GetFileName(f.Function.Module.Name); } catch { return ""; }
-    }
-
-    private static int SafeIlOffset(CorDebugFrame f)
+    private static string SafeModuleName(ICorDebugFrame f)
     {
         try
         {
-            var il = new CorDebugILFrame((ICorDebugILFrame)f.Raw);
-            return (int)il.IP.pnOffset;
+            f.GetFunction(out var function);
+            function.GetModule(out var module);
+            return Path.GetFileName(CorDebugApi.ModuleName(module));
+        }
+        catch { return ""; }
+    }
+
+    private static int SafeIlOffset(ICorDebugFrame f)
+    {
+        try
+        {
+            ((ICorDebugIlFrame)f).GetIp(out int offset, out _);
+            return offset;
         }
         catch { return -1; }
     }
 
-    private static MdbgLocal[]? ReadLocals(CorDebugThread thread)
+    private static MdbgLocal[]? ReadLocals(ICorDebugThread thread)
     {
-        CorDebugILFrame il;
-        try { il = new CorDebugILFrame((ICorDebugILFrame)thread.ActiveFrame.Raw); }
-        catch { return null; }
+        thread.GetActiveFrame(out var frame);
+        if (frame is not ICorDebugIlFrame il) return null;
 
+        il.EnumerateArguments(out var args);
+        il.EnumerateLocalVariables(out var locals);
         var list = new List<MdbgLocal>();
-        Add(list, il.Arguments, "arg", isArg: true);
-        Add(list, il.LocalVariables, "local", isArg: false);
+        Add(list, args, "arg", isArg: true);
+        Add(list, locals, "local", isArg: false);
         return list.ToArray();
 
-        static void Add(List<MdbgLocal> list, CorDebugValue[]? values, string prefix, bool isArg)
+        static void Add(List<MdbgLocal> list, ICorDebugValueEnum values, string prefix, bool isArg)
         {
-            if (values is null) return;
-            for (int i = 0; i < values.Length; i++)
+            int index = 0;
+            foreach (var value in CorDebugApi.Enumerate<ICorDebugValue>(values.Next))
             {
                 string type, val;
-                try { type = values[i].Type.ToString(); } catch { type = "?"; }
-                try { val = FormatValue(values[i]); } catch { val = "<?>"; }
-                list.Add(new MdbgLocal($"{prefix}_{i}", val, type, isArg));
+                try { value.GetType(out var elementType); type = elementType.ToString(); } catch { type = "?"; }
+                try { val = FormatValue(value); } catch { val = "<?>"; }
+                list.Add(new MdbgLocal($"{prefix}_{index++}", val, type, isArg));
             }
         }
     }
 
     /// <summary>Best-effort display string for a managed value: null / string / array-summary / primitive /
     /// object placeholder. Falls back to the element-type name on any failure.</summary>
-    private static string FormatValue(CorDebugValue v)
+    private static string FormatValue(ICorDebugValue original)
     {
-        try
+        var value = Dereference(original);
+        switch (value)
         {
-            return v switch
-            {
-                CorDebugReferenceValue r => r.IsNull ? "null" : FormatValue(r.Dereference()),
-                CorDebugStringValue s => "\"" + ReadCorString(s) + "\"",
-                CorDebugArrayValue a => $"{a.ElementType}[{a.Count}]",
-                CorDebugBoxValue b => "{" + (b.Object.IsValueClass ? "struct" : "object") + "}",
-                CorDebugObjectValue o => "{" + (o.IsValueClass ? "struct" : "object") + "}",
-                CorDebugGenericValue g => ReadPrimitive(g, v.Type, v.Size),
-                _ => v.Type.ToString(),
-            };
+            case null: return "null";
+            case ICorDebugStringValue text: return "\"" + ReadCorString(text) + "\"";
+            case ICorDebugArrayValue array:
+                array.GetElementType(out var elementType);
+                array.GetCount(out uint count);
+                return $"{elementType}[{count}]";
+            case ICorDebugBoxValue box:
+                box.GetObject(out var boxed);
+                return DescribeObject(boxed);
+            case ICorDebugObjectValue obj: return DescribeObject(obj);
+            case ICorDebugGenericValue primitive:
+                value.GetType(out var primitiveType);
+                value.GetSize(out int size);
+                return ReadPrimitive(primitive, primitiveType, size);
+            default:
+                value.GetType(out var type);
+                return type.ToString();
         }
-        catch { return "<?>"; }
     }
 
-    private static string ReadPrimitive(CorDebugGenericValue g, CorElementType et, int size)
+    private static string DescribeObject(ICorDebugObjectValue value)
+    {
+        value.IsValueClass(out bool isValueClass);
+        return isValueClass ? "{struct}" : "{object}";
+    }
+
+    private static string ReadPrimitive(ICorDebugGenericValue g, CorElementType et, int size)
     {
         IntPtr buf = Marshal.AllocHGlobal(Math.Max(size, 8));
         try
@@ -712,32 +749,17 @@ internal sealed class ManagedDebugEngine
 
     private static string Truncate(string s) => s.Length <= 200 ? s : s[..200] + "…";
 
-    /// <summary>Read a debuggee string in full, then bound it for display. The ClrDebug wrapper materializes the
-    /// result as <c>new string(buffer, 0, actualLength)</c> using the string's FULL length, so the buffer must be
-    /// sized to the whole string — passing a smaller cap throws ArgumentOutOfRangeException (which would drop the
-    /// value entirely, not truncate it). So fetch exactly <c>s.Length</c> and let <see cref="Truncate"/> cap the
-    /// shown text. An empty string is returned directly (GetString(0) would return E_INVALIDARG and throw).</summary>
-    private static string ReadCorString(CorDebugStringValue s)
+    /// <summary>Read inspectable strings into a buffer that includes room for the CLR's null terminator.</summary>
+    private static unsafe string ReadCorString(ICorDebugStringValue value)
     {
         const int MaxInspectableString = 64 * 1024;
-        int len = Math.Max(s.Length, 0);
-        if (len == 0) return "";
-        if (len > MaxInspectableString) return $"<string length {len:N0}; preview suppressed>";
-        return Truncate(s.GetString(len));
-    }
-
-    // ---- helpers ----
-
-    private void SafeContinue(CorDebugController c)
-    {
-        try { c.Continue(false); }
-        catch (Exception ex) { _emit(new MdbgEvent { Ev = Mdbg.Error, Message = "continue failed: " + ex.Message }); }
-    }
-
-    private void Guard(Action a)
-    {
-        try { a(); }
-        catch (Exception ex) { _emit(new MdbgEvent { Ev = Mdbg.Error, Message = ex.GetType().Name + ": " + ex.Message }); }
+        value.GetLength(out int length);
+        if (length <= 0) return "";
+        if (length > MaxInspectableString) return $"<string length {length:N0}; preview suppressed>";
+        var buffer = new char[length + 1];
+        fixed (char* text = buffer)
+            value.GetString(buffer.Length, out _, (nint)text);
+        return Truncate(new string(buffer, 0, length));
     }
 
     private static string Quote(string s) => s.Contains(' ') && !s.StartsWith('"') ? $"\"{s}\"" : s;

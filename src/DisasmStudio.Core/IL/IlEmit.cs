@@ -1,5 +1,5 @@
 using DisasmStudio.Core.Disasm;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.IL;
 
@@ -56,7 +56,10 @@ internal static class ExprWriter
             case UnaryExpr u when u.Op is UnOp.SignExtend or UnOp.ZeroExtend:
                 int fromBits = Math.Clamp(u.E.Size, 1, 8) * 8;
                 int toBits = Math.Clamp(u.Width, 1, 8) * 8;
-                w.Op($"(uint{toBits}_t)({(u.Op == UnOp.SignExtend ? "int" : "uint")}{fromBits}_t)(");
+                if (u.Op == UnOp.ZeroExtend && fromBits == toBits)
+                    w.Op($"(uint{toBits}_t)(");
+                else
+                    w.Op($"(uint{toBits}_t)({(u.Op == UnOp.SignExtend ? "int" : "uint")}{fromBits}_t)(");
                 Write(w, u.E, c, comp); w.Op(")");
                 break;
             case UnaryExpr u:
@@ -86,10 +89,34 @@ internal static class ExprWriter
                 Child(w, t.Cond, c, comp); w.Op(" ? "); Child(w, t.T, c, comp); w.Op(" : "); Child(w, t.F, c, comp);
                 break;
 
+            case IntegerIntrinsicExpr intrinsic:
+                w.Sym(IntegerSemantics.IntrinsicName(intrinsic.Op, intrinsic.Width)); w.Op("(");
+                for (int i = 0; i < intrinsic.Args.Length; i++)
+                {
+                    if (i > 0) w.Op(", ");
+                    Write(w, intrinsic.Args[i], c, comp);
+                }
+                w.Op(")");
+                break;
+
+            case AtomicUpdateExpr atomic:
+            {
+                string operation = atomic.Compare is null ? atomic.Op.ToString().ToLowerInvariant() : $"cmp{atomic.Condition}_add";
+                w.Sym($"__x86_atomic_{operation}{atomic.Size * 8}"); w.Op("(");
+                Write(w, atomic.Memory.Addr, c, comp); w.Op(", ");
+                if (atomic.Compare is { } compare) { Write(w, compare, c, comp); w.Op(", "); }
+                Write(w, atomic.Operand, c, comp); w.Op(")");
+                break;
+            }
+
             case CallExpr call:
                 // Indirect calls (no resolved name) go through a declared helper so they stay valid C.
                 if (call.Name is null && comp) w.Sym("__icall");
                 else if (call.Name is not null) w.Sym(comp ? Sanitize(call.Name) : call.Name);
+                else if (c && call.Target is not (RegExpr or VarExpr or SymExpr))
+                {
+                    w.Op("("); Write(w, call.Target, c); w.Op(")");
+                }
                 else Write(w, call.Target, c, comp);
                 w.Op("(");
                 bool first = true;
@@ -115,13 +142,13 @@ internal static class ExprWriter
     ];
 
     /// <summary>The fixed set of placeholder globals the compilable preamble must declare.</summary>
-    public static IEnumerable<string> FlagGlobals => KnownFlags.Append("__unk");
+    public static IEnumerable<string> FlagGlobals => KnownFlags.Concat(["fs_base", "gs_base", "__unk"]);
 
     private static void WriteRaw(IlWriter w, string text)
     {
         bool neg = text.StartsWith('!');
         string id = neg ? text[1..] : text;
-        if (!KnownFlags.Contains(id)) id = "__unk";
+        if (!KnownFlags.Contains(id) && id is not ("fs_base" or "gs_base")) id = "__unk";
         if (neg) w.Op("!");
         w.Var(id);
     }
@@ -145,7 +172,14 @@ internal static class ExprWriter
         switch (s)
         {
             case AssignStmt a:
+                if (a.Src is not AtomicUpdateExpr { Compare: null }) { Write(w, a.Dest, c, comp); w.Op(" = "); }
+                Write(w, a.Src, c, comp); return true;
+            case GuardedAssignStmt a:
+                w.Kw("if"); w.Sp(); w.Op("("); Write(w, a.Cond, c, comp); w.Op(")"); w.Sp();
                 Write(w, a.Dest, c, comp); w.Op(" = "); Write(w, a.Src, c, comp); return true;
+            case X86IntrinsicStmt intrinsic:
+                WriteX86Intrinsic(w, intrinsic, c, comp);
+                return true;
             case CallStmt cs:
                 Write(w, cs.Call, c, comp); return true;
             case ReturnStmt r:
@@ -155,6 +189,10 @@ internal static class ExprWriter
                 return true;
             case GotoStmt g:
                 w.Kw("goto"); w.Sp(); w.Sym($"loc_{g.Target:X}"); return true;
+            case IndirectGotoStmt g:
+                if (comp) { w.Kw("return"); w.Sp(); w.Sym("__indirect_jump"); w.Op("("); }
+                else { w.Kw("goto"); w.Sp(); w.Op(c ? "*(" : "("); }
+                Write(w, g.Target, c, comp); w.Op(")"); return true;
             case BranchStmt b:
                 w.Kw("if"); w.Sp(); w.Op("("); Write(w, b.Cond, c, comp); w.Op(")"); w.Sp();
                 w.Kw("goto"); w.Sp(); w.Sym($"loc_{b.IfTrue:X}"); return true;
@@ -169,6 +207,46 @@ internal static class ExprWriter
             default:
                 return false;
         }
+    }
+
+    private static void WriteX86Intrinsic(IlWriter w, X86IntrinsicStmt intrinsic, bool c, bool comp)
+    {
+        if (intrinsic.Result is { } result)
+        {
+            Write(w, result, c, comp);
+            w.Op(" = ");
+        }
+        w.Sym(intrinsic.HelperName());
+        w.Op("(");
+        bool first = true;
+        void Argument(Expr operand)
+        {
+            if (!first) w.Op(", ");
+            first = false;
+            if (operand is not LoadExpr memory)
+            {
+                Write(w, operand, c, comp);
+                return;
+            }
+            if (comp)
+            {
+                w.Op("(void *)(uintptr_t)("); Write(w, memory.Addr, c, comp); w.Op(")");
+            }
+            else if (memory.Width == 0) Write(w, memory.Addr, c);
+            else
+            {
+                w.Type($"mem{memory.Width * 8}");
+                w.Op("["); Write(w, memory.Addr, c); w.Op("]");
+            }
+        }
+        if (intrinsic.MemoryWrite is { } destinationMemory) Argument(destinationMemory);
+        foreach (var input in intrinsic.Inputs) Argument(input);
+        if (intrinsic.Mask is { } mask)
+        {
+            Argument(mask.Register);
+            if (!mask.Zeroing && intrinsic.Result is { } old) Argument(old);
+        }
+        w.Op(")");
     }
 
     private static string BinStr(BinOp op) => op switch

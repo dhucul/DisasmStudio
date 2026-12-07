@@ -18,7 +18,7 @@ public sealed class EmulationDialog : Window
     private sealed record Finding(ulong Va, string Address, string Kind, string Detail);
 
     public EmulationDialog(Window owner, string funcName, EmulationResult er, Func<ulong, string?> nameFor,
-        Action<ulong> onNavigate, Action onApplyComments, Action onApplyPatch)
+        Action<ulong> onNavigate, Func<bool> onApplyComments, Func<bool>? onApplyPatch)
     {
         Owner = owner;
         FontFamily = AppFonts.Ui;
@@ -46,7 +46,7 @@ public sealed class EmulationDialog : Window
             TextWrapping = TextWrapping.Wrap,
             Foreground = Palette.Subtext1Brush,
             Text = $"Emulation {statusText} after {er.Steps:N0} steps.   " +
-                   $"{er.Values.Count:N0} resolved value(s), {er.Branches.Count:N0} folded branch(es), " +
+                   $"{er.Values.Count:N0} resolved value(s), {er.Branches.Count:N0} branch visit(s), " +
                    $"{er.MemoryWrites.Count:N0} decrypted byte(s).",
         };
 
@@ -55,9 +55,9 @@ public sealed class EmulationDialog : Window
         foreach (var v in er.Values.Values.OrderBy(v => v.Va))
             findings.Add(new Finding(v.Va, v.Va.ToString("X"), "value",
                 $"{v.Reg} = 0x{(ulong)v.Value:X}  ({v.Value})"));
-        foreach (var b in er.Branches.OrderBy(b => b.Va).DistinctBy(b => b.Va))
+        foreach (var b in er.ObservedBranches)
             findings.Add(new Finding(b.Va, b.Va.ToString("X"), "branch",
-                b.Taken ? "condition always TRUE (take the branch)" : "condition always FALSE (fall through)"));
+                b.Description));
 
         // A DataGrid (not a ListView) so the results pick up the app's dark theme from Dark.xaml — the
         // implicit TextBlock style pins cell text to the light TextPrimary, which on a ListView's default
@@ -87,9 +87,9 @@ public sealed class EmulationDialog : Window
         };
 
         var commentBtn = new Button { Content = "Apply as comments", MinWidth = 150, Margin = new Thickness(0, 0, 8, 0), IsEnabled = findings.Count > 0 };
-        commentBtn.Click += (_, _) => { onApplyComments(); commentBtn.Content = "Comments applied ✓"; commentBtn.IsEnabled = false; };
-        var patchBtn = new Button { Content = "Patch decrypted bytes", MinWidth = 170, Margin = new Thickness(0, 0, 8, 0), IsEnabled = er.MemoryWrites.Count > 0 };
-        patchBtn.Click += (_, _) => { onApplyPatch(); Close(); };
+        commentBtn.Click += (_, _) => { commentBtn.Content = onApplyComments() ? "Comments applied ✓" : "Analysis has changed"; commentBtn.IsEnabled = false; };
+        var patchBtn = new Button { Content = "Patch decrypted bytes", MinWidth = 170, Margin = new Thickness(0, 0, 8, 0), IsEnabled = onApplyPatch is not null && er.MemoryWrites.Count > 0 };
+        patchBtn.Click += (_, _) => { if (onApplyPatch?.Invoke() == true) Close(); else { patchBtn.Content = "Patch unavailable"; patchBtn.IsEnabled = false; } };
         var closeBtn = new Button { Content = "Close", MinWidth = 80, IsCancel = true };
         closeBtn.Click += (_, _) => Close();
 

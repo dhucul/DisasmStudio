@@ -1,7 +1,7 @@
 // LZMA decompressor — a self-contained port of Igor Pavlov's public-domain LZMA SDK (the C# reference
 // decoder: range decoder + output window + the LZMA decoder). It is used to undo VMProtect's "Pack the
 // Output File" LZMA compression statically (see VmpStaticUnpacker), so the project gains LZMA support
-// without a NuGet dependency — in keeping with the "Iced + OS + BCL only" philosophy.
+// without a NuGet dependency — in keeping with the "OS + BCL only" philosophy.
 //
 // The SDK predates nullable reference types; its logic is reproduced faithfully (only renamed from its
 // RangeCoder/LZ sub-namespaces to flat internal types) and kept isolated behind the small Lzma.Decode

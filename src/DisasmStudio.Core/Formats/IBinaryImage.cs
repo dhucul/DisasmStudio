@@ -12,13 +12,13 @@ public interface IBinaryImage
     BinaryFormat Format { get; }
     string FormatName { get; }
 
-    /// <summary>16 for x86, 64 for x64 — fed straight to Iced's decoder bitness.</summary>
+    /// <summary>16 or 32 for x86, 64 for x64 — used to select the x86 decoder mode.</summary>
     int Bitness { get; }
     string ArchName { get; }
 
     /// <summary>The instruction set to decode with. Defaults to x86/x64 by bitness; only <see cref="RawImage"/>
     /// overrides it to an ARM-family architecture (chosen in the raw-load dialog). This is the single signal
-    /// that routes an image to the Iced (x86/x64) or Capstone (ARM) decoder + analysis path.</summary>
+    /// that selects the decoder and analysis path for the image.</summary>
     Architecture Arch => Bitness == 64 ? Architecture.X64 : Architecture.X86;
 
     /// <summary>True when this image decodes as ARM/Thumb/AArch64 — x86-only features (decompiler, debugger,

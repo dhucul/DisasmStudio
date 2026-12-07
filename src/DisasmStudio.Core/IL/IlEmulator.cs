@@ -9,9 +9,13 @@ public enum EmuStatus { Returned, UnknownBranch, Budget, HaltedAsm, NoCode }
 /// <summary>A concrete value an instruction computed under emulation (an obfuscated constant resolved).</summary>
 public readonly record struct ResolvedValue(ulong Va, string Reg, long Value, int Width);
 
-/// <summary>A branch whose condition was constant under emulation (a folded / opaque predicate). <see cref="Taken"/>
-/// is true when the taken (IfTrue) edge is the one always followed.</summary>
+/// <summary>The outcome of a single visit to a conditional branch.</summary>
 public readonly record struct BranchFold(ulong Va, bool Taken);
+
+public readonly record struct BranchObservation(ulong Va, bool Taken, bool FellThrough)
+{
+    public string Description => Taken && FellThrough ? "observed both outcomes" : Taken ? "observed taken" : "observed fallthrough";
+}
 
 /// <summary>Everything an <see cref="IlEmulator"/> run observed.</summary>
 public sealed class EmulationResult
@@ -22,6 +26,8 @@ public sealed class EmulationResult
     public SortedDictionary<ulong, byte> MemoryWrites { get; } = [];
     /// <summary>Branches whose condition folded to a constant along the emulated path.</summary>
     public List<BranchFold> Branches { get; } = [];
+    public IEnumerable<BranchObservation> ObservedBranches => Branches.GroupBy(b => b.Va).OrderBy(g => g.Key)
+        .Select(g => new BranchObservation(g.Key, g.Any(b => b.Taken), g.Any(b => !b.Taken)));
     public EmuStatus Status { get; set; }
     public ulong StoppedAt { get; set; }
     public int Steps { get; set; }
@@ -47,7 +53,7 @@ public sealed class EmulationOptions
 /// predicates (a branch whose condition is known). Nothing in the target executes — this is pure interpretation
 /// of our IR against a copy of the bytes, bounded by a step budget.
 /// </summary>
-public sealed class IlEmulator
+public sealed partial class IlEmulator
 {
     private readonly IBinaryImage _image;
     private readonly ArchModel _model;
@@ -90,11 +96,28 @@ public sealed class IlEmulator
                 switch (st)
                 {
                     case AssignStmt a: ExecAssign(a); break;
+                    case GuardedAssignStmt a:
+                    {
+                        var condition = Eval(a.Cond);
+                        if (!condition.Known) WriteDest(a.Dest, Val.Unknown);
+                        else if (condition.V != 0) ExecAssign(new AssignStmt { Va = a.Va, Dest = a.Dest, Src = a.Src });
+                        break;
+                    }
+                    case X86IntrinsicStmt intrinsic: ExecuteX86Intrinsic(intrinsic); break;
                     case CallStmt: ClobberVolatiles(); break;
                     case NopStmt: break;
+                    case ReturnStmt { Value: CallExpr }: Finish(EmuStatus.HaltedAsm, st.Va, steps); return; // opaque external tail transfer
                     case ReturnStmt: Finish(EmuStatus.Returned, st.Va, steps); return;
                     case AsmStmt: Finish(EmuStatus.HaltedAsm, st.Va, steps); return;   // unmodelled op — state is now unreliable
                     case GotoStmt g: next = g.Target; break;
+                    case IndirectGotoStmt g:
+                    {
+                        var target = Eval(g.Target);
+                        if (!target.Known || !lf.ByStart.ContainsKey((ulong)target.V))
+                        { Finish(EmuStatus.UnknownBranch, st.Va, steps); return; }
+                        next = (ulong)target.V;
+                        break;
+                    }
                     case BranchStmt b:
                     {
                         var c = Eval(b.Cond);
@@ -162,7 +185,7 @@ public sealed class IlEmulator
 
         // Record a genuinely-computed constant (skip trivial moves of a literal/symbol/register, and skip
         // stack-pointer bookkeeping like `sub rsp, N` which is just prologue noise, not a resolved value).
-        if (v.Known && a.Dest is RegExpr re && a.Src is BinExpr or UnaryExpr or LoadExpr or TernaryExpr
+        if (v.Known && a.Dest is RegExpr re && a.Src is BinExpr or UnaryExpr or LoadExpr or TernaryExpr or IntegerIntrinsicExpr
             && !_model.IsStackPtr(_model.Canon(re.Reg)))
             _result.Values[a.Va] = new ResolvedValue(a.Va, re.Reg.Name, Mask(v.V, re.Reg.Width), re.Reg.Width);
     }
@@ -177,6 +200,7 @@ public sealed class IlEmulator
                 break;
             case RegExpr re:
             {
+                ForgetX86Vector(re);
                 var canon = _model.Canon(re.Reg);
                 if (!v.Known) { _regKnown.Remove(canon); break; }
                 if (re.Reg.Width >= 4) _regKnown[canon] = Mask(v.V, re.Reg.Width);       // 32-bit write zero-extends
@@ -236,14 +260,52 @@ public sealed class IlEmulator
             }
             case BinExpr b: return EvalBin(b);
             case CmpExpr c: return EvalCmp(c);
+            case AtomicUpdateExpr atomic: return EvalAtomicUpdate(atomic);
             case TernaryExpr t:
             {
                 var cond = Eval(t.Cond);
                 if (!cond.Known) return Val.Unknown;
                 return Eval(cond.V != 0 ? t.T : t.F);
             }
+            case IntegerIntrinsicExpr intrinsic:
+            {
+                Span<long> args = stackalloc long[intrinsic.Args.Length];
+                for (int i = 0; i < args.Length; i++)
+                {
+                    var arg = Eval(intrinsic.Args[i]);
+                    if (!arg.Known) return Val.Unknown;
+                    args[i] = arg.V;
+                }
+                return IntegerSemantics.TryIntrinsic(intrinsic.Op, intrinsic.Width, args, out long value)
+                    ? Val.K(value) : Val.Unknown;
+            }
             default: return Val.Unknown;   // RawExpr / CallExpr / VarExpr (not present in Low IL) → unknown
         }
+    }
+
+    private Val EvalAtomicUpdate(AtomicUpdateExpr atomic)
+    {
+        var address = Eval(atomic.Memory.Addr);
+        var old = address.Known ? ReadMem((ulong)address.V, atomic.Size) : Val.Unknown;
+        var operand = Eval(atomic.Operand);
+        var applyUpdate = Val.K(1);
+        if (atomic.Compare is { } compare)
+        {
+            var reference = Eval(compare);
+            applyUpdate = old.Known && reference.Known
+                ? Eval(Lifter.ApxComparePredicate(atomic.Condition, new Const(old.V, atomic.Size), new Const(reference.V, atomic.Size)))
+                : Val.Unknown;
+        }
+        if (applyUpdate.Known && applyUpdate.V == 0)
+            WriteDest(atomic.Memory, old);  // CMPccXADD unlocks with a store on both paths.
+        else
+        {
+            var value = applyUpdate.Known && old.Known && operand.Known
+                && IntegerSemantics.TryBinary(atomic.Op, old.V, operand.V, atomic.Size, out long updated)
+                ? Val.K(updated) : Val.Unknown;
+            WriteDest(atomic.Memory, value);
+        }
+        return old;
     }
 
     private Val EvalBin(BinExpr b)
@@ -317,6 +379,7 @@ public sealed class IlEmulator
     private void ClobberVolatiles()
     {
         InvalidateMemory();
+        _x86Vectors.Clear();
         var drop = _regKnown.Keys.Where(k => _model.CallerSaved.Contains(_model.Canon(k))).ToList();
         foreach (var k in drop) _regKnown.Remove(k);
     }
@@ -327,7 +390,7 @@ public sealed class IlEmulator
         // x86: rsp; ARM64: sp; ARM32: sp. Build it from the return-reg family is wrong, so name it directly.
         return _image.IsArm
             ? new RegId("sp", _image.Bitness == 64 ? 8 : 4)
-            : X86Model.FromIced(_image.Bitness == 64 ? Iced.Intel.Register.RSP : Iced.Intel.Register.ESP);
+            : X86Model.FromRegister(_image.Bitness == 64 ? DisasmStudio.Core.Disasm.X86.Register.RSP : DisasmStudio.Core.Disasm.X86.Register.ESP);
     }
 
     /// <summary>Mask a value to the low <paramref name="w"/> bytes (result carries only those bits, zero-extended).</summary>

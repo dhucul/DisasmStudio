@@ -1,19 +1,13 @@
 using DisasmStudio.Core.Analysis;
+using DisasmStudio.Core.Disasm;
 using DisasmStudio.Core.Formats;
-using Gee.External.Capstone;
-using Gee.External.Capstone.Arm;
-using Gee.External.Capstone.Arm64;
 
 namespace DisasmStudio.Core.IL;
 
 /// <summary>
-/// Lifts an ARM-family function's decoded instructions to Low IL, parallel to the x86/x64 <see cref="Lifter"/>
-/// but driven by Capstone. This stage covers the AArch64 (ARM64) integer + control-flow subset; anything
-/// outside it (SIMD/FP/system/atomics, and — for now — 32-bit ARM / Thumb) is carried through verbatim as an
-/// <see cref="AsmStmt"/> so output is always produced. Flags use the same deferred model as the x86 lifter:
-/// a flag-setting instruction (the <c>s</c> suffix / <c>cmp</c> / <c>tst</c>) records a deferred definition
-/// that the following <c>b.&lt;cc&gt;</c> / <c>cs*</c> turns into a real comparison.
-/// The neutral IL it produces feeds the shared MediumLifter / Structurer / emitters unchanged.
+/// Low IL for ARM, Thumb and AArch64. Instructions outside the modeled integer and control-flow
+/// subset retain their assembly text. Comparison and flag-setting instructions feed conditional
+/// branches and assignments through the shared IL expression types.
 /// </summary>
 public sealed class ArmLifter : ILifter, IDisposable
 {
@@ -24,9 +18,9 @@ public sealed class ArmLifter : ILifter, IDisposable
     private readonly IReadOnlyDictionary<ulong, string> _names;
     private readonly IReadOnlyDictionary<ulong, ulong[]> _jumpTables;
     private readonly bool _is64;
-    private readonly CapstoneArm64Disassembler? _a64;   // AArch64
-    private readonly CapstoneArmDisassembler? _a32;      // 32-bit ARM + Thumb
     private FlagDef _flag;
+    private VarExpr? _itPredicate;
+    private ArmCondition _itFirst;
 
     public ArmLifter(IBinaryImage image, IReadOnlyDictionary<ulong, string> names,
         IReadOnlyDictionary<ulong, ulong[]> jumpTables)
@@ -35,21 +29,9 @@ public sealed class ArmLifter : ILifter, IDisposable
         _names = names;
         _jumpTables = jumpTables;
         _is64 = image.Arch == Architecture.Arm64;
-        if (_is64)
-        {
-            _a64 = CapstoneDisassembler.CreateArm64Disassembler(Arm64DisassembleMode.Arm | Arm64DisassembleMode.LittleEndian);
-            _a64.EnableInstructionDetails = true;
-        }
-        else
-        {
-            var mode = (image.Arch == Architecture.Thumb ? ArmDisassembleMode.Thumb : ArmDisassembleMode.Arm)
-                       | ArmDisassembleMode.LittleEndian;
-            _a32 = CapstoneDisassembler.CreateArmDisassembler(mode);
-            _a32.EnableInstructionDetails = true;
-        }
     }
 
-    public void Dispose() { _a64?.Dispose(); _a32?.Dispose(); }
+    public void Dispose() { }
 
     private static readonly RegExpr X0 = new(new RegId("x0", 8));
     private static readonly RegExpr R0 = new(new RegId("r0", 4));
@@ -61,18 +43,47 @@ public sealed class ArmLifter : ILifter, IDisposable
         {
             var lb = new LiftedBlock { Start = bb.Start, End = bb.End, Out = bb.Out };
             _flag = default;   // flags don't carry meaningfully across block boundaries
+            _itPredicate = null;
 
-            // Decode the whole block in one Capstone call, not instruction-by-instruction: this is what
-            // lets Capstone carry Thumb IT-block state (the predication of the guarded instructions) and
-            // handle mixed 16/32-bit Thumb encodings. A64/A32 are unaffected by the change.
-            int len = bb.End > bb.Start ? (int)(bb.End - bb.Start) : 4;
-            byte[] buf = _image.ReadBytesAtVa(bb.Start, Math.Min(len, 1 << 20));
-            if (buf.Length == 0) { blocks.Add(lb); continue; }
-
-            if (_is64)
-                foreach (var i in _a64!.Disassemble(buf, (long)bb.Start)) LiftA64((ulong)i.Address, i, lb.Stmts);
-            else
-                foreach (var i in _a32!.Disassemble(buf, (long)bb.Start)) LiftA32((ulong)i.Address, i, lb.Stmts);
+            int len = bb.End > bb.Start ? (int)Math.Min(bb.End - bb.Start, 1u << 20) : 4;
+            byte[] bytes = _image.ReadBytesAtVa(bb.Start, len);
+            byte itState = 0;
+            for (int offset = 0; offset < bytes.Length;)
+            {
+                var remaining = bytes.AsSpan(offset);
+                int size = ArmInstructionDecoder.InstructionSize(_image.Arch, remaining);
+                if (size == 0 || size > remaining.Length) break;
+                ulong address = bb.Start + (ulong)offset;
+                var instruction = ArmInstructionDecoder.Decode(_image.Arch, remaining, address);
+                if (instruction is { } decoded)
+                {
+                    if (_is64) LiftA64(address, decoded, lb.Stmts);
+                    else
+                    {
+                        if (itState != 0 && decoded.ItState == 0)
+                        {
+                            decoded = decoded with
+                            {
+                                Condition = (ArmCondition)(itState >> 4),
+                                UpdateFlags = decoded.UpdateFlags && !decoded.SuppressFlagsInIt,
+                            };
+                            itState = ArmInstructionDecoder.AdvanceIt(itState);
+                        }
+                        if (decoded.ItState != 0) itState = decoded.ItState;
+                        LiftA32(address, decoded, lb.Stmts);
+                        if (itState == 0) _itPredicate = null;
+                    }
+                }
+                else
+                {
+                    // Preserve the decoder's width so an unmodeled instruction cannot shift later IL addresses.
+                    lb.Stmts.Add(new AsmStmt { Va = address, Text = ArmInstructionDecoder.Raw(_image.Arch, remaining[..size]) });
+                    _flag = default;
+                    if (itState != 0) itState = ArmInstructionDecoder.AdvanceIt(itState);
+                    if (itState == 0) _itPredicate = null;
+                }
+                offset += size;
+            }
 
             blocks.Add(lb);
         }
@@ -82,20 +93,26 @@ public sealed class ArmLifter : ILifter, IDisposable
         return lf;
     }
 
-    private void LiftA64(ulong va, Arm64Instruction ins, List<Stmt> outp)
+    private void LiftA64(ulong va, ArmDecodedInstruction ins, List<Stmt> outp)
     {
         void Emit(Stmt s) { s.Va = va; outp.Add(s); }
-        Arm64Operand[] ops = ins.Details.Operands;
+        ArmOperand[] ops = ins.Operands;
         string m = ins.Mnemonic;
+        if (ops.Any(op => op.Type == ArmOperandKind.Register && !IsA64Integer(op.Register)))
+        {
+            Emit(new AsmStmt { Text = ins.Text });
+            _flag = default;
+            return;
+        }
 
         // ---- control flow ----
         switch (m)
         {
-            case "ret": Emit(new ReturnStmt { Value = X0 }); return;
+            case "ret" or "retaa" or "retab": Emit(new ReturnStmt { Value = X0 }); return;
             case "nop": Emit(new NopStmt()); return;
-            case "b" when ops.Length >= 1 && ops[0].Type == Arm64OperandType.Immediate:
+            case "b" when ops.Length >= 1 && ops[0].Type == ArmOperandKind.Immediate:
                 Emit(new GotoStmt { Target = (ulong)ops[0].Immediate }); return;
-            case "bl" when ops.Length >= 1 && ops[0].Type == Arm64OperandType.Immediate:
+            case "bl" when ops.Length >= 1 && ops[0].Type == ArmOperandKind.Immediate:
             {
                 ulong t = (ulong)ops[0].Immediate;
                 string name = _names.TryGetValue(t, out var n) ? n : $"sub_{t:X}";
@@ -115,7 +132,7 @@ public sealed class ArmLifter : ILifter, IDisposable
                         Cases = cases,
                         Selectors = cases.Select(c => unchecked((long)c)).ToArray(),
                     });
-                else Emit(new AsmStmt { Text = Text(ins) });
+                else Emit(new AsmStmt { Text = ins.Text });
                 _flag = default;
                 return;
             case "cbz" or "cbnz" when ops.Length >= 2:
@@ -136,7 +153,7 @@ public sealed class ArmLifter : ILifter, IDisposable
         }
         if (m.StartsWith("b.", StringComparison.Ordinal) && ops.Length >= 1)
         {
-            Emit(new BranchStmt { Cond = Condition(ins.Details.ConditionCode), IfTrue = (ulong)ops[0].Immediate, IfFalse = va + 4 });
+            Emit(new BranchStmt { Cond = Condition(ins.Condition), IfTrue = (ulong)ops[0].Immediate, IfFalse = va + 4 });
             return;
         }
 
@@ -154,25 +171,25 @@ public sealed class ArmLifter : ILifter, IDisposable
         // ---- moves ----
         switch (m)
         {
-            case "mov" or "movz" when ops.Length >= 2 && ops[0].Type == Arm64OperandType.Register:
+            case "mov" or "movz" when ops.Length >= 2 && ops[0].Type == ArmOperandKind.Register:
                 Emit(Assign(RegE(ops[0].Register), Val(ops[1], W(ops[0])))); return;
-            case "movn" or "mvn" when ops.Length >= 2 && ops[0].Type == Arm64OperandType.Register:
+            case "movn" or "mvn" when ops.Length >= 2 && ops[0].Type == ArmOperandKind.Register:
             {
                 int w = W(ops[0]);
                 Emit(Assign(RegE(ops[0].Register), new UnaryExpr(UnOp.Not, Val(ops[1], w), w))); return;
             }
-            case "movk" when ops.Length >= 2 && ops[0].Type == Arm64OperandType.Register:
+            case "movk" when ops.Length >= 2 && ops[0].Type == ArmOperandKind.Register:
             {
                 int w = W(ops[0]);
                 var d = RegE(ops[0].Register);
-                int shift = ops[1].ShiftOperation == Arm64ShiftOperation.Invalid ? 0 : ops[1].ShiftValue;
+                int shift = ops[1].Shift == ArmShift.None ? 0 : ops[1].ShiftValue;
                 ulong field = 0xFFFFUL << shift;
                 if (w < 8) field &= (1UL << (w * 8)) - 1;
                 var cleared = new BinExpr(BinOp.And, d, new Const(unchecked((long)~field), w), w);
                 var inserted = new BinExpr(BinOp.And, Val(ops[1], w), new Const(unchecked((long)field), w), w);
                 Emit(Assign(d, new BinExpr(BinOp.Or, cleared, inserted, w))); return;
             }
-            case "adr" or "adrp" when ops.Length >= 2 && ops[0].Type == Arm64OperandType.Register:
+            case "adr" or "adrp" when ops.Length >= 2 && ops[0].Type == ArmOperandKind.Register:
             {
                 long addr = ops[1].Immediate;
                 Expr src = _names.TryGetValue((ulong)addr, out var nm) ? new SymExpr((ulong)addr, nm) : new Const(addr, 8);
@@ -181,30 +198,36 @@ public sealed class ArmLifter : ILifter, IDisposable
         }
 
         // ---- conditional select ----
-        if ((m == "csel") && ops.Length >= 3 && ops[0].Type == Arm64OperandType.Register)
+        if ((m == "csel") && ops.Length >= 3 && ops[0].Type == ArmOperandKind.Register)
         {
             int w = W(ops[0]);
-            Emit(Assign(RegE(ops[0].Register), new TernaryExpr(Condition(ins.Details.ConditionCode), Val(ops[1], w), Val(ops[2], w))));
+            Emit(Assign(RegE(ops[0].Register), new TernaryExpr(Condition(ins.Condition), Val(ops[1], w), Val(ops[2], w))));
             return;
         }
-        if (m is "cset" or "csetm" && ops.Length >= 1 && ops[0].Type == Arm64OperandType.Register)
+        if (m is "cset" or "csetm" && ops.Length >= 1 && ops[0].Type == ArmOperandKind.Register)
         {
             int w = W(ops[0]);
             Expr t = m == "cset" ? new Const(1, w) : new Const(-1, w);
-            Emit(Assign(RegE(ops[0].Register), new TernaryExpr(Condition(ins.Details.ConditionCode), t, new Const(0, w))));
+            Emit(Assign(RegE(ops[0].Register), new TernaryExpr(Condition(ins.Condition), t, new Const(0, w))));
             return;
         }
 
         // ---- loads / stores ----
-        if (IsLoad(m) && ops.Length >= 2 && ops[0].Type == Arm64OperandType.Register && ops[1].Type == Arm64OperandType.Memory)
+        if (IsLoad(m) && ops.Length >= 2 && ops[0].Type == ArmOperandKind.Register && ops[1].Type == ArmOperandKind.Memory)
         { EmitLoad(m, ins, ops, Emit); return; }
-        if (IsStore(m) && ops.Length >= 2 && ops[0].Type == Arm64OperandType.Register && ops[1].Type == Arm64OperandType.Memory)
+        if (IsLoad(m) && ops.Length >= 2 && ops[0].Type == ArmOperandKind.Register && ops[1].Type == ArmOperandKind.Immediate)
+        {
+            var destination = RegE(ops[0].Register);
+            Emit(Assign(destination, ReadMemory(new Const(ops[1].Immediate, 8), MemWidth(m, ops[0]), destination.Size, SignedLoad(m))));
+            return;
+        }
+        if (IsStore(m) && ops.Length >= 2 && ops[0].Type == ArmOperandKind.Register && ops[1].Type == ArmOperandKind.Memory)
         { EmitStore(m, ins, ops, Emit); return; }
-        if ((m == "ldp" || m == "stp") && ops.Length >= 3 && ops[2].Type == Arm64OperandType.Memory)
+        if ((m == "ldp" || m == "stp") && ops.Length >= 3 && ops[2].Type == ArmOperandKind.Memory)
         { EmitPair(m, ins, ops, Emit); return; }
 
         // ---- two-source arithmetic / logical ----
-        if (ArithOp(m) is BinOp bop && ops.Length >= 3 && ops[0].Type == Arm64OperandType.Register)
+        if (ArithOp(m) is BinOp bop && ops.Length >= 3 && ops[0].Type == ArmOperandKind.Register)
         {
             var d = RegE(ops[0].Register); int w = W(ops[0]);
             Emit(Assign(d, new BinExpr(bop, Val(ops[1], w), Val(ops[2], w), w)));
@@ -212,15 +235,15 @@ public sealed class ArmLifter : ILifter, IDisposable
             return;
         }
         // bic/orn: op1 <op> ~op2
-        if ((m is "bic" or "bics" or "orn") && ops.Length >= 3 && ops[0].Type == Arm64OperandType.Register)
+        if ((m is "bic" or "bics" or "orn" or "eon") && ops.Length >= 3 && ops[0].Type == ArmOperandKind.Register)
         {
             var d = RegE(ops[0].Register); int w = W(ops[0]);
             var notR = new UnaryExpr(UnOp.Not, Val(ops[2], w), w);
-            Emit(Assign(d, new BinExpr(m == "orn" ? BinOp.Or : BinOp.And, Val(ops[1], w), notR, w)));
+            Emit(Assign(d, new BinExpr(m switch { "orn" => BinOp.Or, "eon" => BinOp.Xor, _ => BinOp.And }, Val(ops[1], w), notR, w)));
             SetFlags(ins, d, w);
             return;
         }
-        if ((m is "neg" or "negs") && ops.Length >= 2 && ops[0].Type == Arm64OperandType.Register)
+        if ((m is "neg" or "negs") && ops.Length >= 2 && ops[0].Type == ArmOperandKind.Register)
         {
             var d = RegE(ops[0].Register); int w = W(ops[0]);
             Emit(Assign(d, new UnaryExpr(UnOp.Neg, Val(ops[1], w), w)));
@@ -228,7 +251,7 @@ public sealed class ArmLifter : ILifter, IDisposable
             return;
         }
         // madd/msub: op0 = op3 +/- op1*op2
-        if ((m is "madd" or "msub" or "mul" or "mneg") && ops.Length >= 3 && ops[0].Type == Arm64OperandType.Register)
+        if ((m is "madd" or "msub" or "mul" or "mneg") && ops.Length >= 3 && ops[0].Type == ArmOperandKind.Register)
         {
             var d = RegE(ops[0].Register); int w = W(ops[0]);
             var prod = new BinExpr(BinOp.Mul, Val(ops[1], w), Val(ops[2], w), w);
@@ -244,7 +267,7 @@ public sealed class ArmLifter : ILifter, IDisposable
         }
 
         // Outside the lifted subset — carry verbatim and assume flags touched.
-        Emit(new AsmStmt { Text = Text(ins) });
+        Emit(new AsmStmt { Text = ins.Text });
         _flag = default;
     }
 
@@ -255,32 +278,33 @@ public sealed class ArmLifter : ILifter, IDisposable
     private static bool IsStore(string m) => m is "str" or "strb" or "strh"
         or "stur" or "sturb" or "sturh" or "stlr" or "stxr";
 
-    private void EmitLoad(string m, Arm64Instruction ins, Arm64Operand[] ops, Action<Stmt> emit)
+    private void EmitLoad(string m, ArmDecodedInstruction ins, ArmOperand[] ops, Action<Stmt> emit)
     {
         var d = RegE(ops[0].Register);
         int w = MemWidth(m, ops[0]);
+        bool signed = SignedLoad(m);
         var mem = ops[1];
-        bool post = ins.Details.WriteBack && ops.Length >= 3 && ops[2].Type == Arm64OperandType.Immediate;
-        if (ins.Details.WriteBack && !post)   // pre-index: base += disp, then load from base
+        bool post = ins.WriteBack && ops.Length >= 3 && ops[2].Type == ArmOperandKind.Immediate;
+        if (ins.WriteBack && !post)   // pre-index: base += disp, then load from base
         {
             emit(Assign(RegE(mem.Memory.Base), AddDisp(RegE(mem.Memory.Base), mem.Memory.Displacement)));
-            emit(Assign(d, new LoadExpr(RegE(mem.Memory.Base), w)));
+            emit(Assign(d, ReadMemory(RegE(mem.Memory.Base), w, d.Size, signed)));
         }
         else if (post)                        // post-index: load from base, then base += imm
         {
-            emit(Assign(d, new LoadExpr(RegE(mem.Memory.Base), w)));
+            emit(Assign(d, ReadMemory(RegE(mem.Memory.Base), w, d.Size, signed)));
             emit(Assign(RegE(mem.Memory.Base), AddDisp(RegE(mem.Memory.Base), ops[2].Immediate)));
         }
-        else emit(Assign(d, new LoadExpr(Addr(mem), w)));
+        else emit(Assign(d, ReadMemory(Addr(mem), w, d.Size, signed)));
     }
 
-    private void EmitStore(string m, Arm64Instruction ins, Arm64Operand[] ops, Action<Stmt> emit)
+    private void EmitStore(string m, ArmDecodedInstruction ins, ArmOperand[] ops, Action<Stmt> emit)
     {
         var src = Val(ops[0], W(ops[0]));
         int w = MemWidth(m, ops[0]);
         var mem = ops[1];
-        bool post = ins.Details.WriteBack && ops.Length >= 3 && ops[2].Type == Arm64OperandType.Immediate;
-        if (ins.Details.WriteBack && !post)
+        bool post = ins.WriteBack && ops.Length >= 3 && ops[2].Type == ArmOperandKind.Immediate;
+        if (ins.WriteBack && !post)
         {
             emit(Assign(RegE(mem.Memory.Base), AddDisp(RegE(mem.Memory.Base), mem.Memory.Displacement)));
             emit(Assign(new LoadExpr(RegE(mem.Memory.Base), w), src));
@@ -293,15 +317,15 @@ public sealed class ArmLifter : ILifter, IDisposable
         else emit(Assign(new LoadExpr(Addr(mem), w), src));
     }
 
-    private void EmitPair(string m, Arm64Instruction ins, Arm64Operand[] ops, Action<Stmt> emit)
+    private void EmitPair(string m, ArmDecodedInstruction ins, ArmOperand[] ops, Action<Stmt> emit)
     {
         bool load = m == "ldp";
         var mem = ops[2];
         int w = W(ops[0]);                       // element width (x = 8, w = 4)
         long disp = mem.Memory.Displacement;
-        bool post = ins.Details.WriteBack && ops.Length >= 4 && ops[3].Type == Arm64OperandType.Immediate;
+        bool post = ins.WriteBack && ops.Length >= 4 && ops[3].Type == ArmOperandKind.Immediate;
 
-        if (ins.Details.WriteBack && !post)      // pre-index: fold disp into the base up front
+        if (ins.WriteBack && !post)      // pre-index: fold disp into the base up front
         {
             emit(Assign(RegE(mem.Memory.Base), AddDisp(RegE(mem.Memory.Base), disp)));
             disp = 0;
@@ -325,40 +349,49 @@ public sealed class ArmLifter : ILifter, IDisposable
 
     // ---- operand lowering ----
 
-    private Expr Val(Arm64Operand op, int width)
+    private Expr Val(ArmOperand op, int width)
     {
         int w = width == 0 ? 8 : width;
         switch (op.Type)
         {
-            case Arm64OperandType.Register:
-                return Shifted(RegE(op.Register), op, w);
-            case Arm64OperandType.Immediate:
+            case ArmOperandKind.Register:
+                return Shifted(RegisterValue(op.Register, w), op, w);
+            case ArmOperandKind.Immediate:
                 return Shifted(new Const(op.Immediate, w), op, w);   // e.g. `#1, lsl #12` → 0x1000 (folded downstream)
-            case Arm64OperandType.Memory:
+            case ArmOperandKind.Memory:
                 return new LoadExpr(Addr(op), w);                    // the index shift is handled inside Addr
             default:
                 return new RawExpr(op.Type.ToString());
         }
     }
 
-    // Apply an operand-level shift/extend (LSL/LSR/ASR/ROR). ShiftValue must only be read when a shift
-    // is present — Capstone throws otherwise.
-    private static Expr Shifted(Expr e, Arm64Operand op, int w) =>
-        op.ShiftOperation != Arm64ShiftOperation.Invalid
-            ? new BinExpr(ShiftOp(op.ShiftOperation), e, new Const(op.ShiftValue, w), w)
-            : e;
+    // Apply the shift recorded on an operand before it is used in an expression.
+    private static Expr Shifted(Expr expression, ArmOperand op, int width)
+    {
+        if (op.Extend != ArmExtend.None)
+        {
+            int bytes = op.Extend switch { ArmExtend.Uxtb or ArmExtend.Sxtb => 1, ArmExtend.Uxth or ArmExtend.Sxth => 2,
+                ArmExtend.Uxtw or ArmExtend.Sxtw => 4, _ => 8 };
+            bool sign = op.Extend is ArmExtend.Sxtb or ArmExtend.Sxth or ArmExtend.Sxtw or ArmExtend.Sxtx;
+            Expr narrowed = expression.Size <= bytes || bytes == 8 ? expression
+                : new BinExpr(BinOp.And, expression, new Const((1L << (8 * bytes)) - 1, bytes), bytes);
+            expression = new UnaryExpr(sign ? UnOp.SignExtend : UnOp.ZeroExtend, narrowed, width);
+        }
+        if (op.Shift == ArmShift.Rrx) return new RawExpr(op.Format());
+        if (op.Shift == ArmShift.None && op.ShiftValue == 0) return expression;
+        Expr amount = op.ShiftRegister.IsValid ? RegE(op.ShiftRegister) : new Const(op.ShiftValue, width);
+        return new BinExpr(ShiftOp(op.Shift), expression, amount, width);
+    }
 
     /// <summary>Address expression of a memory operand: <c>base + (index &lt;&lt; shift) + disp</c>.</summary>
-    private Expr Addr(Arm64Operand op)
+    private Expr Addr(ArmOperand op)
     {
         var mem = op.Memory;
         Expr? acc = Has(mem.Base) ? RegE(mem.Base) : null;
         if (Has(mem.Index))
         {
-            Expr ix = RegE(mem.Index);
-            if (op.ShiftOperation != Arm64ShiftOperation.Invalid && op.ShiftValue > 0)
-                ix = new BinExpr(ShiftOp(op.ShiftOperation), ix, new Const(op.ShiftValue, 8), 8);
-            acc = acc is null ? ix : new BinExpr(BinOp.Add, acc, ix, 8);
+            Expr ix = Shifted(RegisterValue(mem.Index, WidthOf(mem.Index.Name)), op, 8);
+            acc = acc is null ? ix : new BinExpr(op.SubtractIndex ? BinOp.Sub : BinOp.Add, acc, ix, 8);
         }
         if (mem.Displacement != 0)
         {
@@ -368,17 +401,28 @@ public sealed class ArmLifter : ILifter, IDisposable
         return acc ?? new Const(0, 8);
     }
 
-    private static Expr AddrOf(Arm64Register baseReg, long disp) =>
+    private static Expr AddrOf(ArmRegister baseReg, long disp) =>
         disp == 0 ? RegE(baseReg) : new BinExpr(BinOp.Add, RegE(baseReg), new Const(disp, 8), 8);
 
     private static AssignStmt Assign(Expr dest, Expr src) => new() { Dest = dest, Src = src };
     private static Expr AddDisp(Expr baseExpr, long disp) => new BinExpr(BinOp.Add, baseExpr, new Const(disp, 8), 8);
 
-    private static RegExpr RegE(Arm64Register r) => new(new RegId(r.Name, WidthOf(r.Name)));
+    private static RegExpr RegE(ArmRegister r) => new(new RegId(r.Name, WidthOf(r.Name)));
+    private static Expr RegisterValue(ArmRegister register, int width) => register.Name is "wzr" or "xzr" ? new Const(0, width) : RegE(register);
+    private static bool IsA64Integer(ArmRegister r) => r.IsValid && (r.Name[0] is 'x' or 'w' || r.Name is "sp" or "lr" or "fp");
 
-    private static int W(Arm64Operand op) => op.Type == Arm64OperandType.Register ? WidthOf(op.Register.Name) : 8;
+    private static bool SignedLoad(string operation) => operation.EndsWith("sb", StringComparison.Ordinal)
+        || operation.EndsWith("sh", StringComparison.Ordinal) || operation.EndsWith("sw", StringComparison.Ordinal);
 
-    private static bool Has(Arm64Register? r) => r is not null && !string.IsNullOrEmpty(r.Name);
+    private static Expr ReadMemory(Expr address, int width, int resultWidth, bool signed)
+    {
+        var load = new LoadExpr(address, width);
+        return width == resultWidth ? load : new UnaryExpr(signed ? UnOp.SignExtend : UnOp.ZeroExtend, load, resultWidth);
+    }
+
+    private static int W(ArmOperand op) => op.Type == ArmOperandKind.Register ? WidthOf(op.Register.Name) : 8;
+
+    private static bool Has(ArmRegister r) => r.IsValid;
 
     private static int WidthOf(string name)
     {
@@ -389,7 +433,7 @@ public sealed class ArmLifter : ILifter, IDisposable
         return 8;                  // sp, lr, xzr, and anything else default to 64-bit
     }
 
-    private static int MemWidth(string m, Arm64Operand reg)
+    private static int MemWidth(string m, ArmOperand reg)
     {
         if (m.EndsWith("sw", StringComparison.Ordinal)) return 4;
         if (m.EndsWith("b", StringComparison.Ordinal)) return 1;
@@ -397,12 +441,9 @@ public sealed class ArmLifter : ILifter, IDisposable
         return W(reg);
     }
 
-    private static string Text(Arm64Instruction ins) =>
-        string.IsNullOrEmpty(ins.Operand) ? ins.Mnemonic : $"{ins.Mnemonic} {ins.Operand}";
-
-    private void SetFlags(Arm64Instruction ins, Expr dest, int w)
+    private void SetFlags(ArmDecodedInstruction ins, Expr dest, int w)
     {
-        if (ins.Details.UpdateFlags) _flag = new FlagDef(FlagSource.Result, dest, new Const(0, w));
+        if (ins.UpdateFlags) _flag = new FlagDef(FlagSource.Result, dest, new Const(0, w));
     }
 
     private static BinOp? ArithOp(string m) => m switch
@@ -421,18 +462,18 @@ public sealed class ArmLifter : ILifter, IDisposable
         _ => null,
     };
 
-    private static BinOp ShiftOp(Arm64ShiftOperation s) => s switch
+    private static BinOp ShiftOp(ArmShift s) => s switch
     {
-        Arm64ShiftOperation.ARM64_SFT_LSL or Arm64ShiftOperation.ARM64_SFT_MSL => BinOp.Shl,
-        Arm64ShiftOperation.ARM64_SFT_LSR => BinOp.Shr,
-        Arm64ShiftOperation.ARM64_SFT_ASR => BinOp.Sar,
-        Arm64ShiftOperation.ARM64_SFT_ROR => BinOp.Ror,
+        ArmShift.Lsl => BinOp.Shl,
+        ArmShift.Lsr => BinOp.Shr,
+        ArmShift.Asr => BinOp.Sar,
+        ArmShift.Ror => BinOp.Ror,
         _ => BinOp.Shl,
     };
 
     // ---- flag → condition lowering ----
 
-    private Expr Condition(Arm64ConditionCode cc)
+    private Expr Condition(ArmCondition cc)
     {
         var f = _flag;
         if (f.Source == FlagSource.None) return new RawExpr(CcName(cc));
@@ -447,68 +488,66 @@ public sealed class ArmLifter : ILifter, IDisposable
         return ZeroCond(cc, lhs);
     }
 
-    private static Expr CompareCond(Arm64ConditionCode cc, Expr a, Expr b) => cc switch
+    private static Expr CompareCond(ArmCondition cc, Expr a, Expr b) => cc switch
     {
-        Arm64ConditionCode.ARM64_CC_EQ => new CmpExpr(CmpOp.Eq, a, b),
-        Arm64ConditionCode.ARM64_CC_NE => new CmpExpr(CmpOp.Ne, a, b),
-        Arm64ConditionCode.ARM64_CC_HS => new CmpExpr(CmpOp.UGe, a, b),
-        Arm64ConditionCode.ARM64_CC_LO => new CmpExpr(CmpOp.ULt, a, b),
-        Arm64ConditionCode.ARM64_CC_HI => new CmpExpr(CmpOp.UGt, a, b),
-        Arm64ConditionCode.ARM64_CC_LS => new CmpExpr(CmpOp.ULe, a, b),
-        Arm64ConditionCode.ARM64_CC_GE => new CmpExpr(CmpOp.SGe, a, b),
-        Arm64ConditionCode.ARM64_CC_LT => new CmpExpr(CmpOp.SLt, a, b),
-        Arm64ConditionCode.ARM64_CC_GT => new CmpExpr(CmpOp.SGt, a, b),
-        Arm64ConditionCode.ARM64_CC_LE => new CmpExpr(CmpOp.SLe, a, b),
-        Arm64ConditionCode.ARM64_CC_MI => new CmpExpr(CmpOp.SLt, a, b),
-        Arm64ConditionCode.ARM64_CC_PL => new CmpExpr(CmpOp.SGe, a, b),
-        Arm64ConditionCode.ARM64_CC_AL => new Const(1, 1),
+        ArmCondition.Eq => new CmpExpr(CmpOp.Eq, a, b),
+        ArmCondition.Ne => new CmpExpr(CmpOp.Ne, a, b),
+        ArmCondition.Hs => new CmpExpr(CmpOp.UGe, a, b),
+        ArmCondition.Lo => new CmpExpr(CmpOp.ULt, a, b),
+        ArmCondition.Hi => new CmpExpr(CmpOp.UGt, a, b),
+        ArmCondition.Ls => new CmpExpr(CmpOp.ULe, a, b),
+        ArmCondition.Ge => new CmpExpr(CmpOp.SGe, a, b),
+        ArmCondition.Lt => new CmpExpr(CmpOp.SLt, a, b),
+        ArmCondition.Gt => new CmpExpr(CmpOp.SGt, a, b),
+        ArmCondition.Le => new CmpExpr(CmpOp.SLe, a, b),
+        ArmCondition.Mi => new CmpExpr(CmpOp.SLt, a, b),
+        ArmCondition.Pl => new CmpExpr(CmpOp.SGe, a, b),
+        ArmCondition.Al => new Const(1, 1),
         _ => new RawExpr(CcName(cc)),
     };
 
-    private static Expr ZeroCond(Arm64ConditionCode cc, Expr lhs)
+    private static Expr ZeroCond(ArmCondition cc, Expr lhs)
     {
         var zero = new Const(0, lhs.Size == 0 ? 8 : lhs.Size);
         return cc switch
         {
-            Arm64ConditionCode.ARM64_CC_EQ => new CmpExpr(CmpOp.Eq, lhs, zero),
-            Arm64ConditionCode.ARM64_CC_NE => new CmpExpr(CmpOp.Ne, lhs, zero),
-            Arm64ConditionCode.ARM64_CC_MI => new CmpExpr(CmpOp.SLt, lhs, zero),
-            Arm64ConditionCode.ARM64_CC_PL => new CmpExpr(CmpOp.SGe, lhs, zero),
-            Arm64ConditionCode.ARM64_CC_GT => new CmpExpr(CmpOp.SGt, lhs, zero),
-            Arm64ConditionCode.ARM64_CC_GE => new CmpExpr(CmpOp.SGe, lhs, zero),
-            Arm64ConditionCode.ARM64_CC_LT => new CmpExpr(CmpOp.SLt, lhs, zero),
-            Arm64ConditionCode.ARM64_CC_LE => new CmpExpr(CmpOp.SLe, lhs, zero),
-            Arm64ConditionCode.ARM64_CC_AL => new Const(1, 1),
+            ArmCondition.Eq => new CmpExpr(CmpOp.Eq, lhs, zero),
+            ArmCondition.Ne => new CmpExpr(CmpOp.Ne, lhs, zero),
+            ArmCondition.Mi => new CmpExpr(CmpOp.SLt, lhs, zero),
+            ArmCondition.Pl => new CmpExpr(CmpOp.SGe, lhs, zero),
+            ArmCondition.Gt => new CmpExpr(CmpOp.SGt, lhs, zero),
+            ArmCondition.Ge => new CmpExpr(CmpOp.SGe, lhs, zero),
+            ArmCondition.Lt => new CmpExpr(CmpOp.SLt, lhs, zero),
+            ArmCondition.Le => new CmpExpr(CmpOp.SLe, lhs, zero),
+            ArmCondition.Al => new Const(1, 1),
             _ => new RawExpr(CcName(cc)),
         };
     }
 
-    private static string CcName(Arm64ConditionCode cc)
-    {
-        string s = cc.ToString();               // e.g. "ARM64_CC_EQ"
-        int u = s.LastIndexOf('_');
-        return "cc_" + (u >= 0 ? s[(u + 1)..] : s).ToLowerInvariant();
-    }
+    private static string CcName(ArmCondition cc) => "cc_" + cc.ToString().ToLowerInvariant();
 
     // ================================================================================================
-    //  32-bit ARM (A32) + Thumb. Dispatched on the condition-independent instruction Id; the condition
-    //  suffix rides on the mnemonic in A32, so a predicated non-branch becomes a conditional assignment.
+    //  32-bit ARM (A32) + Thumb. Dispatched on the condition-independent operation; the condition
+    //  suffix rides on the mnemonic in A32, and a predicated non-branch becomes a conditional assignment.
     // ================================================================================================
 
-    private void LiftA32(ulong va, ArmInstruction ins, List<Stmt> outp)
+    private void LiftA32(ulong va, ArmDecodedInstruction ins, List<Stmt> outp)
     {
         void Emit(Stmt s) { s.Va = va; outp.Add(s); }
-        ArmOperand[] ops = ins.Details.Operands;
-        var cc = ins.Details.ConditionCode;
-        ulong fall = va + (ulong)ins.Bytes.Length;
+        ArmOperand[] ops = ins.Operands;
+        var cc = ins.Condition;
+        ulong fall = va + (ulong)ins.Insn.Length;
 
         // A predicated value-producing instruction is a conditional move: dest = cc ? src : dest.
+        Expr Predicate(ArmCondition condition) => _itPredicate is { } predicate
+            ? condition == _itFirst ? predicate : new CmpExpr(CmpOp.Eq, predicate, new Const(0, 1))
+            : Condition(condition);
         void Assn(Expr dest, Expr src) =>
-            Emit(Assign(dest, IsUncond(cc) ? src : new TernaryExpr(ConditionA(cc), src, dest)));
+            Emit(Assign(dest, IsUncond(cc) ? src : new TernaryExpr(Predicate(cc), src, dest)));
 
-        switch (ins.Id)
+        switch (ins.Operation)
         {
-            case ArmInstructionId.ARM_INS_PUSH when ops.Length > 0:
+            case "push" when ops.Length > 0 && IsUncond(cc):
             {
                 int n = ops.Length;
                 Emit(Assign(SpA, new BinExpr(BinOp.Sub, SpA, new Const(4L * n, 4), 4)));
@@ -516,13 +555,13 @@ public sealed class ArmLifter : ILifter, IDisposable
                     Emit(Assign(new LoadExpr(SpPlus(4 * k), 4), RegEA(ops[k])));
                 return;
             }
-            case ArmInstructionId.ARM_INS_POP when ops.Length > 0:
+            case "pop" when ops.Length > 0 && IsUncond(cc):
             {
                 int n = ops.Length;
                 bool hasPc = false;
                 for (int k = 0; k < n; k++)
                 {
-                    if (ops[k].Type == ArmOperandType.Register && ops[k].Register.Name == "pc") { hasPc = true; continue; }
+                    if (ops[k].Type == ArmOperandKind.Register && ops[k].Register.Name == "pc") { hasPc = true; continue; }
                     Emit(Assign(RegEA(ops[k]), new LoadExpr(SpPlus(4 * k), 4)));
                 }
                 Emit(Assign(SpA, new BinExpr(BinOp.Add, SpA, new Const(4L * n, 4), 4)));
@@ -530,20 +569,28 @@ public sealed class ArmLifter : ILifter, IDisposable
                 return;
             }
 
-            case ArmInstructionId.ARM_INS_NOP: Emit(new NopStmt()); return;
-            // An IT instruction only predicates the following 1–4 instructions; Capstone folds that
-            // predication into each guarded instruction's condition code (handled by the Assn wrapper),
-            // so the IT itself lowers to nothing.
-            case ArmInstructionId.ARM_INS_IT: Emit(new NopStmt()); return;
-
-            case ArmInstructionId.ARM_INS_B when ops.Length >= 1:
-                if (IsUncond(cc)) Emit(new GotoStmt { Target = (ulong)ops[0].Immediate });
-                else Emit(new BranchStmt { Cond = ConditionA(cc), IfTrue = (ulong)ops[0].Immediate, IfFalse = fall });
+            case "nop": Emit(new NopStmt()); return;
+            case "it":
+                _itFirst = (ArmCondition)(ins.ItState >> 4);
+                _itPredicate = new VarExpr(new Variable { Name = $"it_{va:X}", Size = 1, Class = VarClass.Temp });
+                Emit(Assign(_itPredicate, Condition(_itFirst)));
                 return;
 
-            case ArmInstructionId.ARM_INS_BL or ArmInstructionId.ARM_INS_BLX when ops.Length >= 1:
+            case "b" when ops.Length >= 1:
+                if (IsUncond(cc)) Emit(new GotoStmt { Target = (ulong)ops[0].Immediate });
+                else Emit(new BranchStmt { Cond = Predicate(cc), IfTrue = (ulong)ops[0].Immediate, IfFalse = fall });
+                return;
+            case "cbz" or "cbnz" when ops.Length >= 2:
+                Emit(new BranchStmt
+                {
+                    Cond = new CmpExpr(ins.Operation == "cbz" ? CmpOp.Eq : CmpOp.Ne, ValA(ops[0]), new Const(0, 4)),
+                    IfTrue = (ulong)ops[1].Immediate, IfFalse = fall,
+                });
+                return;
+
+            case "bl" or "blx" when ops.Length >= 1 && IsUncond(cc):
             {
-                if (ops[0].Type == ArmOperandType.Immediate)
+                if (ops[0].Type == ArmOperandKind.Immediate)
                 {
                     ulong t = (ulong)ops[0].Immediate;
                     string name = _names.TryGetValue(t, out var n) ? n : $"sub_{t:X}";
@@ -554,47 +601,76 @@ public sealed class ArmLifter : ILifter, IDisposable
                 return;
             }
 
-            case ArmInstructionId.ARM_INS_BX when ops.Length >= 1:
-                if (ops[0].Type == ArmOperandType.Register && ops[0].Register.Name == "lr") Emit(new ReturnStmt { Value = R0 });
-                else Emit(new AsmStmt { Text = TextA(ins) });
+            case "bx" when ops.Length >= 1:
+                if (ops[0].Type == ArmOperandKind.Register && ops[0].Register.Name == "lr" && IsUncond(cc)) Emit(new ReturnStmt { Value = R0 });
+                else Emit(new AsmStmt { Text = ins.Text });
                 return;
 
-            case ArmInstructionId.ARM_INS_CMP when ops.Length >= 2:
+            case "cmp" when ops.Length >= 2:
                 _flag = new FlagDef(FlagSource.Compare, ValA(ops[0]), ValA(ops[1])); return;
-            case ArmInstructionId.ARM_INS_CMN when ops.Length >= 2:
+            case "cmn" when ops.Length >= 2:
                 _flag = new FlagDef(FlagSource.Compare, ValA(ops[0]), new UnaryExpr(UnOp.Neg, ValA(ops[1]), 4)); return;
-            case ArmInstructionId.ARM_INS_TST or ArmInstructionId.ARM_INS_TEQ when ops.Length >= 2:
+            case "tst" or "teq" when ops.Length >= 2:
                 _flag = new FlagDef(FlagSource.Test, ValA(ops[0]), ValA(ops[1])); return;
 
-            case ArmInstructionId.ARM_INS_MOV or ArmInstructionId.ARM_INS_MOVW when ops.Length >= 2 && ops[0].Type == ArmOperandType.Register:
+            case "mov" or "movw" when ops.Length >= 2 && ops[0].Type == ArmOperandKind.Register:
+                if (ins.Insn.Flow == FlowKind.Ret && IsUncond(cc)) { Emit(new ReturnStmt { Value = R0 }); return; }
+                if (ops[0].Register.Name == "pc") { Emit(new AsmStmt { Text = ins.Text }); return; }
                 Assn(RegEA(ops[0]), ValA(ops[1])); SetFlagsA(ins, RegEA(ops[0])); return;
-            case ArmInstructionId.ARM_INS_MVN when ops.Length >= 2 && ops[0].Type == ArmOperandType.Register:
+            case "movt" when ops.Length >= 2:
+                var dest = RegEA(ops[0]);
+                var old = new BinExpr(BinOp.And, dest, new Const(0xffff, 4), 4);
+                Assn(dest, new BinExpr(BinOp.Or, old, new Const(ops[1].Immediate << 16, 4), 4));
+                return;
+            case "adr" when ops.Length >= 2:
+                Assn(RegEA(ops[0]), _names.TryGetValue((ulong)ops[1].Immediate, out var symbol)
+                    ? new SymExpr((ulong)ops[1].Immediate, symbol) : ValA(ops[1]));
+                return;
+            case "mvn" when ops.Length >= 2 && ops[0].Type == ArmOperandKind.Register:
                 Assn(RegEA(ops[0]), new UnaryExpr(UnOp.Not, ValA(ops[1]), 4)); SetFlagsA(ins, RegEA(ops[0])); return;
         }
 
         // load / store
-        if (IsLoadA(ins.Id) && ops.Length >= 2 && ops[0].Type == ArmOperandType.Register && ops[1].Type == ArmOperandType.Memory)
+        if (IsLoadA(ins.Operation) && ops.Length >= 2 && ops[0].Type == ArmOperandKind.Register && ops[0].Register.Name != "pc"
+            && ops[1].Type == ArmOperandKind.Immediate)
         {
-            int w = MemWidthA(ins.Id);
-            Assn(RegEA(ops[0]), new LoadExpr(AddrA(ops[1]), w));
+            Assn(RegEA(ops[0]), ReadMemory(new Const(ops[1].Immediate, 4), MemWidthA(ins.Operation), 4, SignedLoad(ins.Operation)));
             return;
         }
         // Only an unconditional store maps to a plain assignment; a predicated store has no clean IL form,
         // so it falls through to a verbatim AsmStmt rather than emitting a wrong unconditional write.
-        if (IsStoreA(ins.Id) && IsUncond(cc) && ops.Length >= 2 && ops[0].Type == ArmOperandType.Register && ops[1].Type == ArmOperandType.Memory)
+        bool load = IsLoadA(ins.Operation), store = IsStoreA(ins.Operation);
+        if ((load || (store && IsUncond(cc))) && ops.Length >= 2 && ops[0].Type == ArmOperandKind.Register
+            && ops[0].Register.Name != "pc" && ops[1].Type == ArmOperandKind.Memory
+            && (!ins.WriteBack || (IsUncond(cc) && ops[1].Memory.Base != ops[0].Register)))
         {
-            int w = MemWidthA(ins.Id);
-            Emit(Assign(new LoadExpr(AddrA(ops[1]), w), ValA(ops[0])));
+            var memory = ops[1];
+            var basis = new RegExpr(new RegId(memory.Memory.Base.Name, 4));
+            bool post = ins.WriteBack && ops.Length >= 3;
+            Expr address = AddrA(memory);
+            if (ins.WriteBack && !post)
+            {
+                Emit(Assign(basis, address));
+                address = basis;
+            }
+            int w = MemWidthA(ins.Operation);
+            if (load) Assn(RegEA(ops[0]), ReadMemory(address, w, 4, SignedLoad(ins.Operation)));
+            else Emit(Assign(new LoadExpr(address, w), ValA(ops[0])));
+            if (post)
+            {
+                var postOffset = ops[2];
+                Emit(Assign(basis, new BinExpr(postOffset.SubtractIndex ? BinOp.Sub : BinOp.Add, basis, ValA(postOffset), 4)));
+            }
             return;
         }
 
         // two-source arithmetic / logical (3-operand; fall back to 2-operand accumulate form)
-        if (ArithOpA(ins.Id) is BinOp bop && ops.Length >= 2 && ops[0].Type == ArmOperandType.Register)
+        if (ArithOpA(ins.Operation) is BinOp bop && ops.Length >= 2 && ops[0].Type == ArmOperandKind.Register && ops[0].Register.Name != "pc")
         {
             var d = RegEA(ops[0]);
             // RSB is reverse-subtract (Op2 - Rn). Everything else is Rn <op> Op2. Both have a 3-operand
             // form (Rd, Rn, Op2) and a 2-operand shorthand (Rd, Op2) where Rn == Rd.
-            Expr src = ins.Id == ArmInstructionId.ARM_INS_RSB
+            Expr src = ins.Operation == "rsb"
                 ? (ops.Length >= 3 ? new BinExpr(BinOp.Sub, ValA(ops[2]), ValA(ops[1]), 4)
                                    : new BinExpr(BinOp.Sub, ValA(ops[1]), d, 4))
                 : (ops.Length >= 3 ? new BinExpr(bop, ValA(ops[1]), ValA(ops[2]), 4)
@@ -603,7 +679,7 @@ public sealed class ArmLifter : ILifter, IDisposable
             SetFlagsA(ins, d);
             return;
         }
-        if (ins.Id == ArmInstructionId.ARM_INS_BIC && ops.Length >= 3 && ops[0].Type == ArmOperandType.Register)
+        if (ins.Operation == "bic" && ops.Length >= 3 && ops[0].Type == ArmOperandKind.Register)
         {
             var d = RegEA(ops[0]);
             Assn(d, new BinExpr(BinOp.And, ValA(ops[1]), new UnaryExpr(UnOp.Not, ValA(ops[2]), 4), 4));
@@ -611,7 +687,7 @@ public sealed class ArmLifter : ILifter, IDisposable
             return;
         }
 
-        Emit(new AsmStmt { Text = TextA(ins) });
+        Emit(new AsmStmt { Text = ins.Text });
         _flag = default;
     }
 
@@ -620,40 +696,40 @@ public sealed class ArmLifter : ILifter, IDisposable
     private static readonly RegExpr SpA = new(new RegId("sp", 4));
     private static Expr SpPlus(int off) => off == 0 ? SpA : new BinExpr(BinOp.Add, SpA, new Const(off, 4), 4);
 
-    private static bool IsUncond(ArmConditionCode cc) => cc is ArmConditionCode.ARM_CC_AL or ArmConditionCode.Invalid;
+    private static bool IsUncond(ArmCondition cc) => cc is ArmCondition.Al or ArmCondition.Nv;
 
-    private static bool IsLoadA(ArmInstructionId id) => id is ArmInstructionId.ARM_INS_LDR or ArmInstructionId.ARM_INS_LDRB
-        or ArmInstructionId.ARM_INS_LDRH or ArmInstructionId.ARM_INS_LDRSB or ArmInstructionId.ARM_INS_LDRSH;
-    private static bool IsStoreA(ArmInstructionId id) => id is ArmInstructionId.ARM_INS_STR or ArmInstructionId.ARM_INS_STRB
-        or ArmInstructionId.ARM_INS_STRH;
+    private static bool IsLoadA(string id) => id is "ldr" or "ldrb"
+        or "ldrh" or "ldrsb" or "ldrsh";
+    private static bool IsStoreA(string id) => id is "str" or "strb"
+        or "strh";
 
-    private static int MemWidthA(ArmInstructionId id) => id switch
+    private static int MemWidthA(string id) => id switch
     {
-        ArmInstructionId.ARM_INS_LDRB or ArmInstructionId.ARM_INS_LDRSB or ArmInstructionId.ARM_INS_STRB => 1,
-        ArmInstructionId.ARM_INS_LDRH or ArmInstructionId.ARM_INS_LDRSH or ArmInstructionId.ARM_INS_STRH => 2,
+        "ldrb" or "ldrsb" or "strb" => 1,
+        "ldrh" or "ldrsh" or "strh" => 2,
         _ => 4,
     };
 
-    private static BinOp? ArithOpA(ArmInstructionId id) => id switch
+    private static BinOp? ArithOpA(string id) => id switch
     {
-        ArmInstructionId.ARM_INS_ADD => BinOp.Add,
-        ArmInstructionId.ARM_INS_SUB or ArmInstructionId.ARM_INS_RSB => BinOp.Sub,
-        ArmInstructionId.ARM_INS_AND => BinOp.And,
-        ArmInstructionId.ARM_INS_ORR => BinOp.Or,
-        ArmInstructionId.ARM_INS_EOR => BinOp.Xor,
-        ArmInstructionId.ARM_INS_MUL => BinOp.Mul,
-        ArmInstructionId.ARM_INS_LSL => BinOp.Shl,
-        ArmInstructionId.ARM_INS_LSR => BinOp.Shr,
-        ArmInstructionId.ARM_INS_ASR => BinOp.Sar,
-        ArmInstructionId.ARM_INS_ROR => BinOp.Ror,
-        ArmInstructionId.ARM_INS_UDIV => BinOp.UDiv,
-        ArmInstructionId.ARM_INS_SDIV => BinOp.SDiv,
+        "add" => BinOp.Add,
+        "sub" or "rsb" => BinOp.Sub,
+        "and" => BinOp.And,
+        "orr" => BinOp.Or,
+        "eor" => BinOp.Xor,
+        "mul" => BinOp.Mul,
+        "lsl" => BinOp.Shl,
+        "lsr" => BinOp.Shr,
+        "asr" => BinOp.Sar,
+        "ror" => BinOp.Ror,
+        "udiv" => BinOp.UDiv,
+        "sdiv" => BinOp.SDiv,
         _ => null,
     };
 
-    private void SetFlagsA(ArmInstruction ins, Expr dest)
+    private void SetFlagsA(ArmDecodedInstruction ins, Expr dest)
     {
-        if (ins.Details.UpdateFlags) _flag = new FlagDef(FlagSource.Result, dest, new Const(0, 4));
+        if (ins.UpdateFlags) _flag = new FlagDef(FlagSource.Result, dest, new Const(0, 4));
     }
 
     private static RegExpr RegEA(ArmOperand op) => new(new RegId(op.Register.Name, 4));
@@ -662,16 +738,13 @@ public sealed class ArmLifter : ILifter, IDisposable
     {
         switch (op.Type)
         {
-            case ArmOperandType.Register:
+            case ArmOperandKind.Register:
             {
-                Expr e = new RegExpr(new RegId(op.Register.Name, 4));
-                if (op.ShiftOperation != ArmShiftOperation.Invalid && op.ShiftValue > 0)
-                    e = new BinExpr(ShiftOpA(op.ShiftOperation), e, new Const(op.ShiftValue, 4), 4);
-                return e;
+                return Shifted(RegEA(op), op, 4);
             }
-            case ArmOperandType.Immediate:
+            case ArmOperandKind.Immediate:
                 return new Const(op.Immediate, 4);
-            case ArmOperandType.Memory:
+            case ArmOperandKind.Memory:
                 return new LoadExpr(AddrA(op), 4);
             default:
                 return new RawExpr(op.Type.ToString());
@@ -685,8 +758,8 @@ public sealed class ArmLifter : ILifter, IDisposable
         if (HasA(mem.Index))
         {
             Expr ix = new RegExpr(new RegId(mem.Index.Name, 4));
-            if (mem.LeftShit > 0) ix = new BinExpr(BinOp.Shl, ix, new Const(mem.LeftShit, 4), 4);
-            acc = acc is null ? ix : new BinExpr(op.IsSubtracted ? BinOp.Sub : BinOp.Add, acc, ix, 4);
+            ix = Shifted(ix, op, 4);
+            acc = acc is null ? ix : new BinExpr(op.SubtractIndex ? BinOp.Sub : BinOp.Add, acc, ix, 4);
         }
         if (mem.Displacement != 0)
         {
@@ -696,71 +769,6 @@ public sealed class ArmLifter : ILifter, IDisposable
         return acc ?? new Const(0, 4);
     }
 
-    private static bool HasA(ArmRegister? r) => r is not null && !string.IsNullOrEmpty(r.Name);
+    private static bool HasA(ArmRegister r) => r.IsValid;
 
-    private static string TextA(ArmInstruction ins) =>
-        string.IsNullOrEmpty(ins.Operand) ? ins.Mnemonic : $"{ins.Mnemonic} {ins.Operand}";
-
-    private static BinOp ShiftOpA(ArmShiftOperation s) => s switch
-    {
-        ArmShiftOperation.ARM_SFT_LSL or ArmShiftOperation.ARM_SFT_LSL_REG => BinOp.Shl,
-        ArmShiftOperation.ARM_SFT_LSR or ArmShiftOperation.ARM_SFT_LSR_REG => BinOp.Shr,
-        ArmShiftOperation.ARM_SFT_ASR or ArmShiftOperation.ARM_SFT_ASR_REG => BinOp.Sar,
-        ArmShiftOperation.ARM_SFT_ROR or ArmShiftOperation.ARM_SFT_ROR_REG => BinOp.Ror,
-        _ => BinOp.Shl,
-    };
-
-    private Expr ConditionA(ArmConditionCode cc)
-    {
-        var f = _flag;
-        if (f.Source == FlagSource.None) return new RawExpr(CcNameA(cc));
-        if (f.Source == FlagSource.Compare) return CompareCondA(cc, f.Left, f.Right);
-        Expr lhs = f.Source == FlagSource.Test
-            ? (f.Left.Equals(f.Right) ? f.Left : new BinExpr(BinOp.And, f.Left, f.Right, Math.Max(1, f.Left.Size)))
-            : f.Left;
-        return ZeroCondA(cc, lhs);
-    }
-
-    private static Expr CompareCondA(ArmConditionCode cc, Expr a, Expr b) => cc switch
-    {
-        ArmConditionCode.ARM_CC_EQ => new CmpExpr(CmpOp.Eq, a, b),
-        ArmConditionCode.ARM_CC_NE => new CmpExpr(CmpOp.Ne, a, b),
-        ArmConditionCode.ARM_CC_HS => new CmpExpr(CmpOp.UGe, a, b),
-        ArmConditionCode.ARM_CC_LO => new CmpExpr(CmpOp.ULt, a, b),
-        ArmConditionCode.ARM_CC_HI => new CmpExpr(CmpOp.UGt, a, b),
-        ArmConditionCode.ARM_CC_LS => new CmpExpr(CmpOp.ULe, a, b),
-        ArmConditionCode.ARM_CC_GE => new CmpExpr(CmpOp.SGe, a, b),
-        ArmConditionCode.ARM_CC_LT => new CmpExpr(CmpOp.SLt, a, b),
-        ArmConditionCode.ARM_CC_GT => new CmpExpr(CmpOp.SGt, a, b),
-        ArmConditionCode.ARM_CC_LE => new CmpExpr(CmpOp.SLe, a, b),
-        ArmConditionCode.ARM_CC_MI => new CmpExpr(CmpOp.SLt, a, b),
-        ArmConditionCode.ARM_CC_PL => new CmpExpr(CmpOp.SGe, a, b),
-        ArmConditionCode.ARM_CC_AL => new Const(1, 1),
-        _ => new RawExpr(CcNameA(cc)),
-    };
-
-    private static Expr ZeroCondA(ArmConditionCode cc, Expr lhs)
-    {
-        var zero = new Const(0, lhs.Size == 0 ? 4 : lhs.Size);
-        return cc switch
-        {
-            ArmConditionCode.ARM_CC_EQ => new CmpExpr(CmpOp.Eq, lhs, zero),
-            ArmConditionCode.ARM_CC_NE => new CmpExpr(CmpOp.Ne, lhs, zero),
-            ArmConditionCode.ARM_CC_MI => new CmpExpr(CmpOp.SLt, lhs, zero),
-            ArmConditionCode.ARM_CC_PL => new CmpExpr(CmpOp.SGe, lhs, zero),
-            ArmConditionCode.ARM_CC_GT => new CmpExpr(CmpOp.SGt, lhs, zero),
-            ArmConditionCode.ARM_CC_GE => new CmpExpr(CmpOp.SGe, lhs, zero),
-            ArmConditionCode.ARM_CC_LT => new CmpExpr(CmpOp.SLt, lhs, zero),
-            ArmConditionCode.ARM_CC_LE => new CmpExpr(CmpOp.SLe, lhs, zero),
-            ArmConditionCode.ARM_CC_AL => new Const(1, 1),
-            _ => new RawExpr(CcNameA(cc)),
-        };
-    }
-
-    private static string CcNameA(ArmConditionCode cc)
-    {
-        string s = cc.ToString();               // e.g. "ARM_CC_EQ"
-        int u = s.LastIndexOf('_');
-        return "cc_" + (u >= 0 ? s[(u + 1)..] : s).ToLowerInvariant();
-    }
 }

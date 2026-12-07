@@ -1,7 +1,7 @@
 using System.Collections.Immutable;
 using DisasmStudio.Core.Disasm;
 using DisasmStudio.Core.Formats;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.Analysis;
 
@@ -31,9 +31,16 @@ public sealed class NoReturnInfo
     public bool IsNoReturnCall(ulong siteVa, ulong? directTarget) =>
         _callSites.Contains(siteVa) || directTarget is ulong t && _functions.Contains(t);
 
+    internal bool TerminatesAtCall(ulong va, in NeutralInsn ins) =>
+        !ins.IsPredicatedCall && ins.Flow is FlowKind.Call or FlowKind.IndirectCall && IsNoReturnCall(va, ins.DirectTarget);
+
     public NoReturnInfo Rebased(ulong slide) => slide == 0
         ? this
         : new NoReturnInfo(_functions.Select(x => x + slide), _callSites.Select(x => x + slide));
+
+    internal NoReturnInfo WithCallSites(IReadOnlyCollection<ulong> callSites) => callSites.Count == 0
+        ? this
+        : new NoReturnInfo(_functions, _callSites.Union(callSites));
 }
 
 /// <summary>
@@ -47,10 +54,15 @@ public static class KnownNoReturnNames
         "abort", "exit", "quick_exit",
         "exitprocess", "exitthread", "fatalexit", "rtlexituserprocess", "rtlexituserthread",
         "raisefailfastexception", "fastfail",
-        "terminate", "unexpected", "cxa_throw", "cxa_rethrow",
+        "terminate", "unexpected", "cxa_throw", "cxa_rethrow", "cxxthrowexception",
         "assert_fail", "stack_chk_fail", "fortify_fail", "chk_fail",
         "invalid_parameter_noinfo_noreturn", "invoke_watson", "amsg_exit",
         "pthread_exit", "thrd_exit", "longjmp", "siglongjmp",
+    };
+    private static readonly HashSet<string> MicrosoftStlThrows = new(StringComparer.Ordinal)
+    {
+        "_Xbad_alloc", "_Xbad_function_call", "_Xlength_error", "_Xout_of_range",
+        "_Throw_C_error", "_Throw_future_error", "_Rethrow_future_exception",
     };
 
     public static bool IsKnown(string? name)
@@ -62,8 +74,14 @@ public static class KnownNoReturnNames
         int bang = n.LastIndexOf('!');
         if (bang >= 0) n = n[(bang + 1)..];
         if (n.StartsWith("__imp_", StringComparison.OrdinalIgnoreCase)) n = n[6..];
+        if (n.StartsWith('?'))
+        {
+            int standardNamespace = n.IndexOf("@std@@", StringComparison.Ordinal);
+            return standardNamespace > 1 && MicrosoftStlThrows.Contains(n[1..standardNamespace]);
+        }
         int paren = n.IndexOf('(');
         if (paren > 0) n = n[..paren];
+        if (n.StartsWith("std::", StringComparison.Ordinal) && MicrosoftStlThrows.Contains(n[5..])) return true;
         int scope = n.LastIndexOf("::", StringComparison.Ordinal);
         if (scope >= 0) n = n[(scope + 2)..];
         n = n.TrimStart('_');
@@ -154,7 +172,7 @@ public static class NoReturnAnalyzer
             {
                 if (token.IsCancellationRequested) return NoReturnInfo.Empty;
                 if (!dis.TryDecode(va, out var ins) || ins.Length <= 0) { va++; continue; }
-                if (ins.Flow is FlowKind.Call or FlowKind.IndirectCall
+                if (!ins.IsPredicatedCall && ins.Flow is FlowKind.Call or FlowKind.IndirectCall
                     && IsKnownNoReturnCall(image, rich, va, ins.DirectTarget, noReturnFunctions,
                         symbolNames, importNames))
                     callSites.Add(va);
@@ -200,7 +218,7 @@ public static class NoReturnAnalyzer
                     // A generic software interrupt can return through an OS/firmware handler (for example
                     // Linux int 0x80). Only x86 instructions that unconditionally trap are proof that normal
                     // fallthrough is impossible; an architecture-neutral interrupt is otherwise unresolved.
-                    if (!IsNonReturningTrap(rich, va)) return true;
+                    if (!IsNonReturningTrap(image, rich, va)) return true;
                     break;
                 case FlowKind.CondJump:
                     if (ins.DirectTarget is not ulong cond || !image.IsExecutableVa(cond)) return true;
@@ -229,7 +247,9 @@ public static class NoReturnAnalyzer
                     break;
                 case FlowKind.Call:
                 case FlowKind.IndirectCall:
-                    if (IsKnownNoReturnCall(image, rich, va, ins.DirectTarget, knownNoReturn,
+                    if (ins.IsPredicatedCall) { work.Push(fall); break; }
+                    if (IsSelfTerminationPath(image, rich, va, fall)
+                        || IsKnownNoReturnCall(image, rich, va, ins.DirectTarget, knownNoReturn,
                             symbolNames, importNames))
                         break;
                     if (ins.DirectTarget is ulong callee && starts.Contains(callee)
@@ -248,10 +268,28 @@ public static class NoReturnAnalyzer
         return false;
     }
 
-    private static bool IsNonReturningTrap(Disassembler? dis, ulong va) =>
+    // On x86, PUSH EAX supplies the pseudo-handle just returned by GetCurrentProcess.
+    // Apply the proof at that call, so an independent path to TerminateProcess can
+    // still supply a different handle and return normally.
+    private static bool IsSelfTerminationPath(IBinaryImage image, Disassembler? dis, ulong va, ulong fall) =>
+        image.Bitness == 32 && dis is not null && dis.TryDecodeAt(va, out var getHandle)
+        && IsKernelImportCall(image, getHandle, "GetCurrentProcess")
+        && dis.TryDecodeAt(fall, out var push) && push.Mnemonic == Mnemonic.Push && push.Op0Register == Register.EAX
+        && dis.TryDecodeAt(push.NextIP, out var terminate) && IsKernelImportCall(image, terminate, "TerminateProcess");
+
+    private static bool IsKernelImportCall(IBinaryImage image, in Instruction ins, string name) =>
+        ins.Mnemonic == Mnemonic.Call && ins.Op0Kind == OpKind.Memory && ins.MemoryBase == Register.None
+        && ins.MemoryIndex == Register.None && ins.SegmentPrefix is Register.None or Register.DS
+        && image.ImportsByIatVa.TryGetValue(ins.MemoryDisplacement64, out var import)
+        && import.Name.Equals(name, StringComparison.Ordinal)
+        && (import.Module.Equals("kernel32.dll", StringComparison.OrdinalIgnoreCase)
+            || import.Module.Equals("kernelbase.dll", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsNonReturningTrap(IBinaryImage image, Disassembler? dis, ulong va) =>
         dis is not null
         && dis.TryDecodeAt(va, out var ins)
-        && ins.Mnemonic is Mnemonic.Int3 or Mnemonic.Ud0 or Mnemonic.Ud1 or Mnemonic.Ud2;
+        && (ins.Mnemonic is Mnemonic.Int3 or Mnemonic.Ud0 or Mnemonic.Ud1 or Mnemonic.Ud2
+            || image is PeImage && ins.Mnemonic == Mnemonic.Int && ins.Immediate8 == 0x29);
 
     private static bool IsKnownNoReturnCall(IBinaryImage image, Disassembler? rich, ulong siteVa,
         ulong? directTarget, IReadOnlySet<ulong> noReturnFunctions,
@@ -274,17 +312,6 @@ public static class NoReturnAnalyzer
         return KnownNoReturnNames.IsKnown(name);
     }
 
-    private static string? ImportNameAt(IBinaryImage image, Disassembler? dis, ulong va)
-    {
-        if (dis is null || !dis.TryDecodeAt(va, out var ins)
-            || ins.Mnemonic is not (Mnemonic.Call or Mnemonic.Jmp)
-            || ins.Op0Kind != OpKind.Memory)
-            return null;
-
-        ulong slot = ins.IsIPRelativeMemoryOperand ? ins.IPRelativeMemoryAddress
-            : ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None
-                ? ins.MemoryDisplacement64
-                : 0;
-        return slot != 0 && image.ImportsByIatVa.TryGetValue(slot, out var import) ? import.Name : null;
-    }
+    private static string? ImportNameAt(IBinaryImage image, Disassembler? dis, ulong va) =>
+        dis is not null && dis.TryDecodeAt(va, out var ins) ? FlowAnalysis.ImportedBranchName(image, ins) : null;
 }

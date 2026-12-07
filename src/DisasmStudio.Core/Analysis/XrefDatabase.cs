@@ -22,6 +22,18 @@ public sealed class XrefDatabase
         _sortedKeys = null;
     }
 
+    internal void RemoveFrom(Predicate<ulong> isSource)
+    {
+        var empty = new List<ulong>();
+        foreach (var (target, refs) in _toTarget)
+        {
+            refs.RemoveAll(xref => isSource(xref.From));
+            if (refs.Count == 0) empty.Add(target);
+        }
+        foreach (ulong target in empty) _toTarget.Remove(target);
+        if (empty.Count > 0) _sortedKeys = null;
+    }
+
     /// <summary>Every reference that targets <paramref name="va"/>.</summary>
     public IReadOnlyList<Xref> To(ulong va) =>
         _toTarget.TryGetValue(va, out var list) ? list : (IReadOnlyList<Xref>)[];
@@ -32,16 +44,16 @@ public sealed class XrefDatabase
     /// Binary-searches a sorted key array (built once after the sweep), so it covers the whole span in
     /// O(log n + k) — no per-byte probe and no length cap that would silently drop tail references.
     /// </summary>
-    public List<Xref> ToRange(ulong lo, ulong hiExclusive)
+    public List<Xref> ToRange(ulong lo, ulong hiExclusive) => [.. EnumerateToRange(lo, hiExclusive)];
+
+    public IEnumerable<Xref> EnumerateToRange(ulong lo, ulong hiExclusive)
     {
-        var result = new List<Xref>();
-        if (lo >= hiExclusive || _toTarget.Count == 0) return result;
+        if (lo >= hiExclusive || _toTarget.Count == 0) yield break;
         var keys = _sortedKeys ??= BuildSortedKeys();
         int lo2 = 0, hi2 = keys.Length;                       // lower-bound: first key >= lo
         while (lo2 < hi2) { int mid = (lo2 + hi2) >> 1; if (keys[mid] < lo) lo2 = mid + 1; else hi2 = mid; }
         for (int i = lo2; i < keys.Length && keys[i] < hiExclusive; i++)
-            result.AddRange(_toTarget[keys[i]]);
-        return result;
+            foreach (var xref in _toTarget[keys[i]]) yield return xref;
     }
 
     private ulong[] BuildSortedKeys()

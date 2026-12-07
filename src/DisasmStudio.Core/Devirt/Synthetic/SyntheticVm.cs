@@ -1,13 +1,12 @@
+using DisasmStudio.Core.Analysis;
 using System.Collections.Generic;
 using System.IO;
-using Iced.Intel;
-using static Iced.Intel.AssemblerRegisters;
 
 namespace DisasmStudio.Core.Devirt.Synthetic;
 
 /// <summary>
 /// A tiny but realistic x86 stack VM, used to prove the devirtualization pipeline end-to-end without a real
-/// (encrypted, anti-debug-protected) VMProtect sample. It assembles — via Iced's encoder — a real entry
+/// (encrypted, anti-debug-protected) VMProtect sample. It assembles — with the built-in patch encoder — a real entry
 /// stub, a dispatcher (<c>movzx eax,[esi]; inc esi; jmp [eax*4+TABLE]</c>) and 8 handler routines whose
 /// native bodies use exactly the canonical stack/VIP patterns <see cref="HandlerClassifier"/> recognises,
 /// then lays them out in a PE32 alongside the handler table (<c>.vmtab</c>) and a bytecode program
@@ -97,9 +96,7 @@ public static class SyntheticVm
     /// <summary>A plain, un-virtualized EXE (push ebp; mov ebp,esp; pop ebp; ret) — for the NoVmFound test.</summary>
     public static byte[] BuildPlainImage()
     {
-        var asm = new Assembler(32);
-        asm.push(ebp); asm.mov(ebp, esp); asm.pop(ebp); asm.ret();
-        var text = Encode(asm, TextVa);
+        byte[] text = [0x55, 0x89, 0xE5, 0x5D, 0xC3];
         return BuildPe(0x3000, 0x1000, [(".text\0\0\0", 0x1000, text, 0x60000020u)]);
     }
 
@@ -122,124 +119,70 @@ public static class SyntheticVm
 
     private static (byte[] Text, ulong[] HandlerVas) AssembleVm()
     {
-        var a = new Assembler(32);
-        var dispatch = a.CreateLabel();
-        var hPushImm = a.CreateLabel();
-        var hPushV0 = a.CreateLabel();
-        var hPopV0 = a.CreateLabel();
-        var hAdd = a.CreateLabel();
-        var hMul = a.CreateLabel();
-        var hCmpLt = a.CreateLabel();
-        var hJz = a.CreateLabel();
-        var hExit = a.CreateLabel();
+        var code = new List<byte>();
+        var handlers = new List<ulong>(HandlerCount);
+        ulong dispatch = 0;
 
-        // entry stub: save context, init VIP/VSP/context-base, enter the dispatcher.
-        a.pushad();
-        a.mov(esi, (uint)VmCodeVa);     // VIP
-        a.mov(edi, (uint)VStackTop);    // VSP
-        a.mov(ebx, (uint)ContextVa);    // context base
-        a.jmp(dispatch);
+        void Bytes(string hex) => code.AddRange(Convert.FromHexString(hex));
+        void Address(ulong address)
+        {
+            for (int i = 0; i < 4; i++) code.Add(unchecked((byte)(address >> (8 * i))));
+        }
 
-        // dispatcher: fetch opcode, advance VIP, dispatch through the handler table.
-        a.Label(ref dispatch);
-        a.movzx(eax, __byte_ptr[esi]);
-        a.inc(esi);
-        a.jmp(__dword_ptr[eax * 4 + (long)TableVa]);
+        void Handler() => handlers.Add(TextVa + (ulong)code.Count);
+        void JumpToDispatch()
+        {
+            var jump = Patcher.Assemble(32, TextVa + (ulong)code.Count, $"jmp 0x{dispatch:X}");
+            if (jump.Bytes is null) throw new InvalidOperationException(jump.Error);
+            code.AddRange(jump.Bytes);
+        }
 
-        // PUSH_IMM: read imm32 from VIP, advance VIP by 4, push onto the virtual stack.
-        a.Label(ref hPushImm);
-        a.mov(eax, __dword_ptr[esi]);
-        a.add(esi, 4);
-        a.sub(edi, 4);
-        a.mov(__dword_ptr[edi], eax);
-        a.jmp(dispatch);
+        // Entry: pushad and initialize the virtual instruction, stack, and context pointers.
+        Bytes("60BE"); Address(VmCodeVa);
+        Bytes("BF"); Address(VStackTop);
+        Bytes("BB"); Address(ContextVa);
+        Bytes("EB00");
+        dispatch = TextVa + (ulong)code.Count;
 
-        // PUSH_V0: push vreg0 (context+0).
-        a.Label(ref hPushV0);
-        a.mov(eax, __dword_ptr[ebx]);
-        a.sub(edi, 4);
-        a.mov(__dword_ptr[edi], eax);
-        a.jmp(dispatch);
+        // movzx eax, byte [esi]; inc esi; jmp dword [eax*4 + table]
+        Bytes("0FB60646FF2485"); Address(TableVa);
 
-        // POP_V0: pop into vreg0.
-        a.Label(ref hPopV0);
-        a.mov(eax, __dword_ptr[edi]);
-        a.add(edi, 4);
-        a.mov(__dword_ptr[ebx], eax);
-        a.jmp(dispatch);
+        // PUSH_IMM: mov eax,[esi]; add esi,4; sub edi,4; mov [edi],eax
+        Handler();
+        Bytes("8B0683C60483EF048907"); JumpToDispatch();
 
-        // ADD / MUL: pop Top0 (right) and Top1 (left), push (left op right). Uniform binop shape.
-        EmitBinOp(a, ref hAdd, dispatch, isMul: false);
-        EmitBinOp(a, ref hMul, dispatch, isMul: true);
+        // PUSH_V0: mov eax,[ebx]; sub edi,4; mov [edi],eax
+        Handler();
+        Bytes("8B0383EF048907"); JumpToDispatch();
 
-        // CMP_LT: pop Top0/Top1, push (Top1 < Top0) as 0/1.
-        a.Label(ref hCmpLt);
-        a.mov(eax, __dword_ptr[edi]);     // Top0 (right)
-        a.add(edi, 4);
-        a.mov(ecx, __dword_ptr[edi]);     // Top1 (left)
-        a.xor(edx, edx);
-        a.cmp(ecx, eax);
-        a.setl(dl);
-        a.mov(__dword_ptr[edi], edx);
-        a.jmp(dispatch);
+        // POP_V0: mov eax,[edi]; add edi,4; mov [ebx],eax
+        Handler();
+        Bytes("8B0783C7048903"); JumpToDispatch();
 
-        // JZ: pop condition, read 4-byte target VIP VA from the stream; if condition == 0, VIP = target.
-        a.Label(ref hJz);
-        a.mov(eax, __dword_ptr[edi]);     // popped condition
-        a.add(edi, 4);
-        a.mov(ecx, __dword_ptr[esi]);     // branch target operand
-        a.add(esi, 4);
-        a.test(eax, eax);
-        a.cmove(esi, ecx);                // if zero -> take the branch
-        a.jmp(dispatch);
+        void BinaryHandler(bool multiply)
+        {
+            Handler();
+            Bytes("8B0783C7048B0F"); // mov eax,[edi]; add edi,4; mov ecx,[edi]
+            Bytes(multiply ? "0FAFC8" : "01C1");
+            Bytes("890F");           // mov [edi],ecx
+            JumpToDispatch();
+        }
 
-        // VM_EXIT: restore context and leave the VM.
-        a.Label(ref hExit);
-        a.popad();
-        a.ret();
+        BinaryHandler(multiply: false);
+        BinaryHandler(multiply: true);
 
-        var r = AssembleWithLabels(a, TextVa,
-            dispatch, hPushImm, hPushV0, hPopV0, hAdd, hMul, hCmpLt, hJz, hExit);
-        var text = r.Bytes;
-        ulong[] handlerVas =
-        [
-            r.Rip(hPushImm), r.Rip(hPushV0), r.Rip(hPopV0), r.Rip(hAdd),
-            r.Rip(hMul), r.Rip(hCmpLt), r.Rip(hJz), r.Rip(hExit),
-        ];
-        return (text, handlerVas);
-    }
+        // CMP_LT: pop right into EAX, read left into ECX, then set and store EDX.
+        Handler();
+        Bytes("8B0783C7048B0F31D239C10F9CC28917"); JumpToDispatch();
 
-    private static void EmitBinOp(Assembler a, ref Label label, Label dispatch, bool isMul)
-    {
-        a.Label(ref label);
-        a.mov(eax, __dword_ptr[edi]);     // Top0 (right)
-        a.add(edi, 4);
-        a.mov(ecx, __dword_ptr[edi]);     // Top1 (left)
-        if (isMul) a.imul(ecx, eax); else a.add(ecx, eax);
-        a.mov(__dword_ptr[edi], ecx);     // result -> new top
-        a.jmp(dispatch);
-    }
+        // JZ: pop the condition, read the bytecode target, and copy it into ESI if the condition is zero.
+        Handler();
+        Bytes("8B0783C7048B0E83C60485C00F44F1"); JumpToDispatch();
 
-    // ---- Iced encode helpers ----
-
-    private static byte[] Encode(Assembler a, ulong rip)
-    {
-        var ms = new MemoryStream();
-        a.Assemble(new StreamCodeWriter(ms), rip);
-        return ms.ToArray();
-    }
-
-    private readonly record struct LabelResult(byte[] Bytes, AssemblerResult Result)
-    {
-        public ulong Rip(Label l) => Result.GetLabelRIP(l);
-    }
-
-    private static LabelResult AssembleWithLabels(Assembler a, ulong rip, params Label[] _)
-    {
-        var ms = new MemoryStream();
-        // ReturnNewInstructionOffsets is required for AssemblerResult.GetLabelRIP to resolve label addresses.
-        var result = a.Assemble(new StreamCodeWriter(ms), rip, BlockEncoderOptions.ReturnNewInstructionOffsets);
-        return new LabelResult(ms.ToArray(), result);
+        // EXIT: popad; ret
+        Handler();
+        Bytes("61C3");
+        return (code.ToArray(), handlers.ToArray());
     }
 
     // ---- minimal PE32 writer (offset == RVA layout, like the .smoke_unpack synthetic builder) ----

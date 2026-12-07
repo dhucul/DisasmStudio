@@ -6,12 +6,13 @@ namespace DisasmStudio.Managed;
 /// <summary>
 /// A small, self-contained C#/ILAsm lexer that turns decompiler output text into coloured
 /// <see cref="DecompLine"/>s reusing the shared <see cref="AsmTokenKind"/> palette. This is deliberately a
-/// text-level tokenizer rather than a hook into ICSharpCode's syntax-tree writer: it is far more robust across
-/// decompiler versions and gives near-identical colouring (keywords, comments, string/char literals, numbers).
+/// text-level tokenizer shared by the C# and IL writers. It colours keywords, comments, literals and numbers.
 /// Managed lines have no address, so every <see cref="DecompLine"/> uses VA 0 (the view renders a blank gutter).
 /// </summary>
 public static class CodeTokenizer
 {
+    internal static bool IsCSharpKeyword(string text) => CSharpKeywords.Contains(text);
+
     public static IReadOnlyList<DecompLine> Tokenize(string text, bool il)
     {
         var keywords = il ? IlKeywords : CSharpKeywords;

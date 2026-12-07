@@ -20,5 +20,8 @@ public sealed record AnalysisOptions
     /// entropy, so the detector would otherwise restrict analysis back onto the (by then dead) loader stub.</summary>
     public bool AssumeUnpacked { get; init; }
 
+    /// <summary>Optional trace evidence file. Otherwise the loader checks the local per-binary trace directory.</summary>
+    public string? RuntimeCodeEvidencePath { get; init; }
+
     public static readonly AnalysisOptions None = new();
 }

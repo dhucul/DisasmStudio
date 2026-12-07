@@ -24,7 +24,7 @@ using DisasmStudio.Debug.Unpacking;
 using DisasmStudio.Managed;
 using DisasmStudio.ManagedDebug;
 using Architecture = DisasmStudio.Core.Formats.Architecture;   // disambiguate from System.Runtime.InteropServices.Architecture
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 using DisasmStudio.Wpf.Controls;
 using DisasmStudio.Wpf.Services;
 using DisasmStudio.Wpf.ViewModels;
@@ -77,7 +77,7 @@ public partial class MainWindow : Window
 
     private void RetireImage(IBinaryImage image, Task analysis)
     {
-        var readers = _activeExports.Append(analysis).ToArray();
+        var readers = _activeExports.Append(analysis).Append(_managedLoad).ToArray();
         _ = Task.WhenAll(readers).ContinueWith(completed =>
         {
             _ = completed.Exception;
@@ -89,6 +89,7 @@ public partial class MainWindow : Window
     {
         if (_result is null || !_dbgViewLive && _image is null) return;
         _analysisStale = true;
+        if (!_dbgViewLive) _managedSeq++;
         _cts?.Cancel();
         Graph.Clear(); _graphFn = null; Decompiler.Clear(); _callGraph = null;
         _analysisRefreshTimer.Stop(); _analysisRefreshTimer.Start();
@@ -156,6 +157,7 @@ public partial class MainWindow : Window
     private AnalysisOptions _loadOptions = AnalysisOptions.None;   // optional non-code sections / PE header folded into the listing
     private ResourceNodeVm? _selectedResource;                    // current leaf in the Resources tree (for Save)
     private ManagedAssembly? _managed;                            // the .NET model when the open image is a managed assembly
+    private Task _managedLoad = Task.CompletedTask;
     private int _managedSeq;                                      // guards the async managed-load against a newer file open
     // Unified undo stack: byte patches / hex edits (kept in lock-step with the image's own undo stack) plus
     // model edits like "create function". Ctrl+Z / the Undo button pop the most recent entry, whatever its kind.
@@ -178,7 +180,6 @@ public partial class MainWindow : Window
     private bool _mdbgTargetIsGui;        // target is a GUI (WinForms/WPF) app — the case where a managed debugger disables the top-level handler
     private bool _mdbgNativeOfferDeclined; // user already declined the "run under the native debugger" offer this session
     private readonly Dictionary<int, BpLoc> _managedBps = [];   // id -> source breakpoint (module + method token + IL offset)
-    private int _nextManagedBpId = 1;
     // Breakpoints toggled on the static listing before (or between) debug runs, kept as static VAs. They are
     // armed at the first stop of each session (rebased by the live ASLR slide) and mirror live toggles, so the
     // set persists across Run / Restart. The gutter reads it whenever the view isn't showing live addresses.
@@ -355,6 +356,18 @@ public partial class MainWindow : Window
         Linear.SelectionChanged += OnAddressFocused;
         Linear.ShowXrefsRequested += va => { SideTabs.SelectedIndex = 0; ShowXrefs(va); };
         Linear.OpenInGraphRequested += OpenGraphTab;
+        Linear.OpenFunctionAssemblyRequested += va =>
+        {
+            if (CenterTabs.SelectedItem == FunctionAssemblyTab) OpenFunctionAssembly(va);
+            else CenterTabs.SelectedItem = FunctionAssemblyTab;
+        };
+        FunctionAssembly.Focused += OnDecompilerFocused;
+        FunctionAssembly.FollowRequested += va => _nav.Navigate(va);
+        FunctionAssembly.ShowInLinearRequested += va =>
+        {
+            CenterTabs.SelectedIndex = 0;
+            _nav.Navigate(va);
+        };
         Linear.OpenInDecompilerRequested += va => { OpenDecompiler(va); CenterTabs.SelectedIndex = 3; };
         Linear.PatchRequested += OnPatchInstruction;
         Linear.RenameRequested += OnRename;
@@ -1365,48 +1378,67 @@ public partial class MainWindow : Window
 
         StatusText.Text = $"Emulating {fn.Name}…";
         var result = _result;
+        var source = CaptureEmulationSource(result);
+        using var inspection = source.Session?.Engine.TryAcquireInspection();
+        if (source.Session is not null && inspection is null)
+        {
+            StatusText.Text = "Pause the target before emulating live code.";
+            return;
+        }
         var decoder = AnalysisDecoder;   // read process memory when emulating a running function
         EmulationResult er;
         try { er = await Task.Run(() => DisasmStudio.Core.IL.Decompiler.Emulate(fn, result, decoder: decoder)); }
-        catch (Exception ex) { StatusText.Text = "Emulation failed: " + ex.Message; return; }
-        if (!ReferenceEquals(_result, result)) return;   // the image changed while emulating
+        catch (Exception ex) { if (IsCurrentEmulation(source)) StatusText.Text = "Emulation failed: " + ex.Message; return; }
+        if (!IsCurrentEmulation(source)) return;
 
         StatusText.Text = $"Emulation {er.Status}: {er.Values.Count} value(s), {er.Branches.Count} branch(es), {er.MemoryWrites.Count} decrypted byte(s).";
-        var dlg = new EmulationDialog(this, fn.Name, er, v => _result?.NameFor(v),
-            onNavigate: v => { CenterTabs.SelectedIndex = 0; _nav.Navigate(v); },
-            onApplyComments: () => ApplyEmulationComments(er),
-            onApplyPatch: () => ApplyEmulationPatch(er));
+        var dlg = new EmulationDialog(this, fn.Name, er, result.NameFor,
+            onNavigate: v => { if (IsCurrentEmulation(source)) { CenterTabs.SelectedIndex = 0; _nav.Navigate(v); } },
+            onApplyComments: () => ApplyEmulationComments(source, er),
+            onApplyPatch: source.Session is null && ReferenceEquals(result.Image, _image) ? () => ApplyEmulationPatch(source, er) : null);
         dlg.Show();
     }
 
+    private sealed record EmulationSource(AnalysisResult Result, long Generation, DebugSession? Session, long Stop);
+
+    private EmulationSource CaptureEmulationSource(AnalysisResult result) =>
+        new(result, _documentGeneration, _dbg, _dbg?.Engine.StopGeneration ?? 0);
+
+    private bool IsCurrentEmulation(EmulationSource source) =>
+        !_closed && source.Generation == _documentGeneration && ReferenceEquals(source.Result, _result)
+        && !_analysisStale && _cts is null && _openOperations == 0 && ReferenceEquals(source.Session, _dbg)
+        && (source.Session is null || source.Session.Engine.IsStopped && source.Stop == source.Session.Engine.StopGeneration);
+
     /// <summary>Attach the emulator's resolved constants and folded predicates as inline comments (via the
     /// Phase-A markup overlay, so they persist and show in every pane).</summary>
-    private void ApplyEmulationComments(EmulationResult er)
+    private bool ApplyEmulationComments(EmulationSource source, EmulationResult er)
     {
-        if (_result is null) return;
-        void Set(ulong v, string text) { _result!.SetComment(v, text); MirrorToStaticMarkup(m => m.Comments[ToStatic(v)] = text); }
+        if (!IsCurrentEmulation(source)) return false;
+        void Set(ulong v, string text) { source.Result.SetComment(v, text); MirrorToStaticMarkup(m => m.Comments[ToStatic(v)] = text); }
         foreach (var v in er.Values.Values) Set(v.Va, $"= 0x{(ulong)v.Value:X} (emulated)");
-        foreach (var b in er.Branches.DistinctBy(b => b.Va))
-            Set(b.Va, b.Taken ? "opaque: always taken (emulated)" : "opaque: never taken (emulated)");
+        foreach (var b in er.ObservedBranches)
+            Set(b.Va, $"{b.Description} (emulated)");
         RefreshAfterMarkup(namesChanged: false);
         if (er.Values.Count > 0 || er.Branches.Count > 0) MarkSessionDirty();
         StatusText.Text = "Applied emulation results as comments.";
+        return true;
     }
 
     /// <summary>Write the emulator's decrypted bytes back into the image (as file-offset patches, undoable via
     /// the change stack) and re-analyze so the decrypted strings surface in the Strings list.</summary>
-    private async void ApplyEmulationPatch(EmulationResult er)
+    private bool ApplyEmulationPatch(EmulationSource source, EmulationResult er)
     {
-        if (!CanEditBytes) return;
-        if (_result is null || _image is null || er.MemoryWrites.Count == 0) return;
+        if (!CanEditBytes || !IsCurrentEmulation(source) || source.Session is not null ||
+            !ReferenceEquals(source.Result.Image, _image) || er.MemoryWrites.Count == 0) return false;
         int patched = 0;
         foreach (var (start, bytes) in ContiguousRuns(er.MemoryWrites))
-            if (_image.PatchVa(start, bytes)) { _changeStack.Push(new ByteEdit(start, start + (ulong)bytes.Length, false)); patched += bytes.Length; }
-        if (patched > 0) MarkSessionDirty();
+            if (source.Result.Image.PatchVa(start, bytes)) { _changeStack.Push(new ByteEdit(start, start + (ulong)bytes.Length, false)); patched += bytes.Length; }
+        if (patched == 0) return false;
+        MarkSessionDirty();
         UpdatePatchButtons();
-        StatusText.Text = $"Patched {patched:N0} decrypted byte(s); re-analyzing to surface decrypted strings…";
         QueueAnalysisRefresh();
-        await StartAnalysis(_image, _nav.Current, CenterTabs.SelectedIndex, fresh: false);
+        StatusText.Text = $"Patched {patched:N0} of {er.MemoryWrites.Count:N0} emulated byte(s). Re-analyzing…";
+        return true;
     }
 
     /// <summary>Group sorted written bytes into maximal contiguous [start, bytes] runs for patching.</summary>
@@ -2054,12 +2086,13 @@ public partial class MainWindow : Window
         }
         else
         {
-            int id = _nextManagedBpId++;
+            int id = NextManagedBreakpointId(_managedBps.Keys);
             var bp = new BpLoc(module, t.Token, t.IlOffset, id);
             _managedBps[id] = bp;
             _mdbg?.SetBreakpoint(bp);
         }
         Managed.SetActiveBreakpoints(_managedBps.Values.Select(b => (b.Token, b.IlOffset)).ToList());
+        MarkSessionDirty();
     }
 
     private void StartManagedDebug()
@@ -2140,7 +2173,13 @@ public partial class MainWindow : Window
             if (ep != 0) launchBps.Add(new BpLoc(module, ep, 0, EntryBreakpointId));
         }
 
-        mdbg.Launch(target, args, Path.GetDirectoryName(dll), launchBps, framework);
+        try { mdbg.Launch(target, args, Path.GetDirectoryName(dll), launchBps, framework); }
+        catch (Exception ex)
+        {
+            EndManagedDebug();
+            StatusText.Text = "Managed-debug launch failed: " + ex.Message;
+            FailElevationHandoff();
+        }
     }
 
     private const int EntryBreakpointId = -1;   // the implicit "stop at entry" breakpoint's id (not a user bp)
@@ -2927,6 +2966,7 @@ public partial class MainWindow : Window
         Hex.WriteByteAt = null;
         _dbg = null; _dbgViewLive = false; _dbgViewForeignBase = 0;   // gutter now reads the static pre-run set again (IsBreakpointAt stays wired)
         Graph.Clear(); _graphFn = null;
+        FunctionAssembly.Clear();
         Debug.SetSession(null);
         DebugDock.Visibility = Visibility.Collapsed;
         if (_savedResult is not null && _image is not null)
@@ -3058,6 +3098,13 @@ public partial class MainWindow : Window
         string prefill = ins.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64
             ? $"{ins.Mnemonic.ToString().ToLowerInvariant()} 0x{ins.NearBranchTarget:X}"
             : "";
+        if (prefill.Length == 0 && (ins.UsesRex2 || ins.UsesApxEvex))
+        {
+            string candidate = (ins.UsesRex2 ? "{rex2} " : "{evex} ") + ins;
+            var reassembled = Patcher.Assemble(_image.Bitness, va, candidate);
+            if (reassembled.Bytes is { } bytes && bytes.AsSpan().SequenceEqual(orig))
+                prefill = candidate;
+        }
         var req = Dialogs.AskPatch(this, va, ins.ToString(), curHex, prefill);
         if (req is null) return;
 
@@ -3456,7 +3503,6 @@ public partial class MainWindow : Window
             foreach (var bp in proj.ManagedBreakpoints)
                 if (bp.Id > 0 && bp.Token != 0 && bp.IlOffset >= 0 && !_managedBps.ContainsKey(bp.Id))
                     _managedBps[bp.Id] = bp;
-        _nextManagedBpId = NextManagedBreakpointId(_managedBps.Keys);
         Managed.SetActiveBreakpoints(_managedBps.Values.Select(b => (b.Token, b.IlOffset)).ToList());
 
         _dllDebug = proj.DllDebug is { } dll && !string.IsNullOrWhiteSpace(dll.HostExe)
@@ -3621,7 +3667,7 @@ public partial class MainWindow : Window
         // Works on _result (the live analysis when fileless-attached), so only that is required — the default
         // filename comes from _result.Image (the file, or the attached process's module path).
         if (_result is null) { MessageBox.Show(this, "Open a binary or attach to a process first.", "Save ASM", MessageBoxButton.OK, MessageBoxImage.Information); return; }
-        // ASM export works for ARM too — it streams the same linear listing the view shows (Capstone-backed).
+        // ASM export streams the same listing shown in the view.
         var dlg = new SaveFileDialog { Title = "Save disassembly", Filter = "Assembly listing|*.asm|Text|*.txt|All files|*.*",
             FileName = ExportBaseName() + ".asm" };
         if (dlg.ShowDialog(this) != true) return;
@@ -3739,7 +3785,7 @@ public partial class MainWindow : Window
         return s.Length > 80 ? s[..80] : s;
     }
 
-    /// <summary>The devirtualizer and debugger are x86/x64-only (they depend on Iced semantics / the Win64
+    /// <summary>The devirtualizer and debugger are x86/x64-only (they depend on x86 semantics / the Win64
     /// ABI). Returns true — after telling the user — when the loaded image is a non-x86 raw blob (ARM-family
     /// or 8051), so the caller bails. Those images still have linear disassembly, the CFG graph, the hex
     /// view, cross-references and ASM export.</summary>
@@ -3911,6 +3957,8 @@ public partial class MainWindow : Window
             // The OEP opt-in and any manual OEP belong to the old file — re-asked when the next packed file opens.
             _oepBreakArmed = false; _oepManualVa = null; _oepMethod = OepMethod.Auto;
             if (OepMethodBtn is not null) UpdateOepMethodCaption();
+            _managedBps.Clear();
+            Managed.SetActiveBreakpoints([]);
             _pendingBreakpoints.Clear();   // breakpoints belong to the old file's addresses
             _jumpAssume.Clear();           // jump what-if assumptions belong to the old file's addresses too
             // Trace highlights belong to the old image's addresses — drop them.
@@ -3952,15 +4000,16 @@ public partial class MainWindow : Window
                 CommitFresh();
                 applied = true;
             }
+            bool refreshManaged = fresh || _analysisStale;
             _analysisStale = false;
-            Graph.Clear(); _graphFn = null; Decompiler.Clear();
+            Graph.Clear(); _graphFn = null; Decompiler.Clear(); FunctionAssembly.Clear();
             _result = result;
             result.UseMarkup(_markup);   // overlay user renames/comments (and re-apply function-start renames) onto the fresh analysis
             _callGraph = null;           // rebuilt lazily against the new result on the next Call Graph tab view
             PopulateLists(result);       // also invalidates _entropy (recomputed lazily on the next Entropy tab view)
             Linear.SetResult(result);
             Hex.SetImage(image);
-            if (fresh) ProbeManaged(image);   // light up the C#/.NET tabs when this PE is a managed assembly
+            if (refreshManaged) _managedLoad = ProbeManaged(image, selectTab: fresh);
             if (fresh) ProbeObjC(image);      // light up the Obj-C tab when this Mach-O carries Objective-C metadata
             SavePatchedBtn.IsEnabled = image.IsDirty;
             UndoBtn.IsEnabled = _changeStack.Count > 0;   // unified stack: also stays live for a pending create-function edit
@@ -3969,7 +4018,8 @@ public partial class MainWindow : Window
             ulong target = initialVa ?? (image.EntryVa != 0 ? image.EntryVa
                 : result.Functions.Count > 0 ? result.Functions[0].Va : image.MinVa);
             // Don't override the C# tab that ProbeManaged just switched to for a managed assembly.
-            if (initialTab is >= 0 and <= 3 && !ReferenceEquals(CenterTabs.SelectedItem, ManagedTab))
+            if ((initialTab is >= 0 and <= 3 || initialTab == CenterTabs.Items.IndexOf(FunctionAssemblyTab))
+                && !ReferenceEquals(CenterTabs.SelectedItem, ManagedTab))
                 CenterTabs.SelectedIndex = initialTab;
             _nav.Navigate(target);
 
@@ -4167,6 +4217,16 @@ public partial class MainWindow : Window
         Decompiler.Clear();
 
         // Managed (.NET) views: retire the previous assembly and hide the tabs until the next probe re-shows them.
+        ClearManagedViews();
+
+        // Objective-C (Mach-O) view: hide the tab until the next probe re-shows it.
+        ObjCTab.Visibility = Visibility.Collapsed;
+        ObjCTree.ItemsSource = null;
+        RefreshFormatChips();
+    }
+
+    private void ClearManagedViews()
+    {
         Managed.Clear();
         _managed?.Dispose();
         _managed = null;
@@ -4177,11 +4237,6 @@ public partial class MainWindow : Window
         NetInfo.Text = "";
         NetSaveBtn.IsEnabled = false;
         NetExtractAllBtn.IsEnabled = false;
-
-        // Objective-C (Mach-O) view: hide the tab until the next probe re-shows it.
-        ObjCTab.Visibility = Visibility.Collapsed;
-        ObjCTree.ItemsSource = null;
-        RefreshFormatChips();
     }
 
     // ---- navigation ----
@@ -4199,6 +4254,7 @@ public partial class MainWindow : Window
         // doesn't lurch under the cursor.
         if (CenterTabs.SelectedIndex == 1) OpenGraph(va, center: false);
         if (CenterTabs.SelectedIndex == 3) OpenDecompiler(va);
+        if (CenterTabs.SelectedItem == FunctionAssemblyTab) OpenFunctionAssembly(va);
         if (CallGraphTabVisible) CallGraphPanel.NavigatedTo(va);   // re-root the call graph when Follow is on
 
         // Data targets read better in the hex view (skip while debugging — keep focus on the live code).
@@ -4340,8 +4396,8 @@ public partial class MainWindow : Window
     private void OpenDecompiler(ulong va)
     {
         if (_analysisStale) return;
-        // The decompiler covers x86/x64 (Iced) and the whole ARM family (Capstone). 8051 has no IL/pseudo-C
-        // path — gate it here so DecompilerView never builds an Iced decoder over 8051 bytes.
+        // The decompiler covers x86/x64 and the ARM family. 8051 has no IL/pseudo-C
+        // path — gate it here so DecompilerView never builds an x86 decoder over 8051 bytes.
         if (_result?.Image.Is8051 == true)
         {
             MessageBox.Show(this, "Pseudo-C decompilation isn't available for 8051/MCS-51. Linear disassembly, " +
@@ -4353,7 +4409,15 @@ public partial class MainWindow : Window
         if (fn is not null && _result is not null) { Decompiler.SetFunction(_result, fn); Decompiler.GoToVa(va); }
     }
 
-    // Populate the graph / decompiler when the user switches to that tab (they build lazily).
+    private void OpenFunctionAssembly(ulong va)
+    {
+        if (_analysisStale || _result is not { } result) { FunctionAssembly.Clear(); return; }
+        if (FunctionAssembly.TrySelect(result, va)) return;
+        if (FindFunction(va) is { } function) FunctionAssembly.ShowFunction(result, function, va);
+        else FunctionAssembly.Clear();
+    }
+
+    // Populate the function views when the user switches to those tabs (they build lazily).
     private void OnCenterTabChanged(object sender, SelectionChangedEventArgs e)
     {
         if (e.Source is not TabControl || _result is null || _openingGraph) return;
@@ -4365,6 +4429,7 @@ public partial class MainWindow : Window
         if (CenterTabs.SelectedIndex == 1) OpenGraph(va, center: true);
         else if (CenterTabs.SelectedIndex == 2) HexGoTo(va);   // land on the current caret, whole instruction highlighted
         else if (CenterTabs.SelectedIndex == 3) { OpenDecompiler(va); if (_dbg is { IsStopped: true }) Decompiler.SetCurrentIp(_dbg.CurrentIp); }
+        else if (CenterTabs.SelectedItem == FunctionAssemblyTab) OpenFunctionAssembly(va);
     }
 
     private Function? FindFunction(ulong va)
@@ -5134,45 +5199,42 @@ public partial class MainWindow : Window
 
     /// <summary>If the freshly-analyzed PE is a managed assembly, build its model on a background thread and
     /// (once done) reveal the C# and .NET tabs. Seq-guarded so a newer file open discards a stale result.</summary>
-    private void ProbeManaged(IBinaryImage image)
+    private async Task ProbeManaged(IBinaryImage image, bool selectTab)
     {
-        if (image.Format != BinaryFormat.Pe || ManagedPeInfo.TryRead(image) is null) return;
+        int seq = ++_managedSeq;
+        if (ManagedPeInfo.TryRead(image) is null)
+        {
+            ClearManagedViews();
+            RefreshFormatChips();
+            return;
+        }
 
-        // Detected synchronously: reveal and switch to the C# view NOW (with a loading note) so the user never
-        // lands on the native disassembly — for a managed image that's just the mscoree stub and looks like a
-        // garbage/encrypted dump. The heavy decompiler load then fills it in; if it fails, we revert to native.
         Managed.ShowLoading("// loading .NET decompiler…");
         ManagedTab.Visibility = Visibility.Visible;
         DotNetTab.Visibility = Visibility.Visible;
         RefreshFormatChips();
-        CenterTabs.SelectedItem = ManagedTab;
-        StatusText.Text = ".NET assembly — loading decompiler…";
+        if (selectTab) CenterTabs.SelectedItem = ManagedTab;
 
-        int seq = ++_managedSeq;
-        var captured = image;
-        Task.Run(() => { ManagedAssembly.TryLoad(captured, out var a); return a; }).ContinueWith(t =>
+        var asm = await Task.Run(() => ManagedAssembly.TryLoad(image, out var loaded) ? loaded : null);
+        if (_closed || seq != _managedSeq || !ReferenceEquals(_image, image))
         {
-            var asm = t.IsCompletedSuccessfully ? t.Result : null;
-            Dispatcher.Invoke(() =>
-            {
-                if (seq != _managedSeq || !ReferenceEquals(_image, captured)) { asm?.Dispose(); return; }
-                if (asm is null)
-                {
-                    // Decompiler couldn't load it — hide the managed tabs and fall back to the native view.
-                    Managed.Clear();
-                    ManagedTab.Visibility = Visibility.Collapsed;
-                    DotNetTab.Visibility = Visibility.Collapsed;
-                    RefreshFormatChips();
-                    CenterTabs.SelectedIndex = 0;
-                    StatusText.Text = ".NET assembly detected, but the decompiler could not load it — showing the native view.";
-                    return;
-                }
-                _managed = asm;
-                Managed.SetAssembly(asm);
-                PopulateManagedTabs(asm);
-                StatusText.Text = $".NET assembly: {asm.Metadata.Name} — showing decompiled C# (native disasm is only the .NET loader stub).";
-            });
-        });
+            asm?.Dispose();
+            return;
+        }
+        if (asm is null)
+        {
+            ClearManagedViews();
+            RefreshFormatChips();
+            StatusText.Text = "The managed decompiler could not read this image.";
+            return;
+        }
+
+        var previous = _managed;
+        _managed = asm;
+        Managed.SetAssembly(asm);
+        PopulateManagedTabs(asm);
+        previous?.Dispose();
+        StatusText.Text = $".NET assembly: {asm.Metadata.Name}";
     }
 
     // ---- Objective-C (Mach-O) path ----
@@ -5206,18 +5268,18 @@ public partial class MainWindow : Window
                        $"{asm.Resources.Count} embedded resource(s)   ·   references: {string.Join(", ", m.ReferencedAssemblies.Take(6))}";
         NetResList.ItemsSource = asm.Resources;
         NetSaveBtn.IsEnabled = false;
-        NetExtractAllBtn.IsEnabled = asm.Resources.Count > 0;
+        NetExtractAllBtn.IsEnabled = asm.Resources.Any(r => r.IsEmbedded);
     }
 
     private void OnNetResourceSelected(object sender, SelectionChangedEventArgs e)
-        => NetSaveBtn.IsEnabled = NetResList.SelectedItem is ManagedResourceEntry;
+        => NetSaveBtn.IsEnabled = NetResList.SelectedItem is ManagedResourceEntry { IsEmbedded: true };
 
     private void OnNetResourceActivate(object sender, MouseButtonEventArgs e) => SaveSelectedManagedResource();
     private void OnNetSaveResource(object sender, RoutedEventArgs e) => SaveSelectedManagedResource();
 
     private async void SaveSelectedManagedResource()
     {
-        if (NetResList.SelectedItem is not ManagedResourceEntry r) return;
+        if (NetResList.SelectedItem is not ManagedResourceEntry { IsEmbedded: true } r) return;
         var dlg = new SaveFileDialog { Title = "Save resource", FileName = SafeResourceFileName(r.Name), Filter = "All files|*.*" };
         if (dlg.ShowDialog(this) != true) return;
         try
@@ -5234,35 +5296,39 @@ public partial class MainWindow : Window
         if (_managed is not { } asm || asm.Resources.Count == 0) return;
         var dlg = new OpenFolderDialog { Title = "Extract all embedded resources to…" };
         if (dlg.ShowDialog(this) != true) return;
-        var (ok, fail) = await Task.Run(() =>
+        string directory = dlg.FolderName;
+        var (ok, fail) = await Task.Run(() => ExtractManagedResources(asm.Resources, directory));
+        if (!_closed && ReferenceEquals(_managed, asm))
+            StatusText.Text = $"Extracted {ok} resource(s) to {directory}" + (fail > 0 ? $"  ({fail} failed)" : "");
+    }
+
+    internal static (int Written, int Failed) ExtractManagedResources(IReadOnlyList<ManagedResourceEntry> resources, string directory)
+    {
+        int ok = 0, fail = 0;
+        foreach (var resource in resources.Where(r => r.IsEmbedded))
         {
-            int ok = 0, fail = 0;
-            var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var r in asm.Resources)
+            try
             {
+                string safe = SafeResourceFileName(resource.Name);
+                string stem = Path.GetFileNameWithoutExtension(safe);
+                string ext = Path.GetExtension(safe);
+                string temp = AtomicFile.TempBeside(Path.Combine(directory, safe));
                 try
                 {
-                    var bytes = r.GetBytes();
-                    if (bytes.Length == 0) continue;
-                    string safe = SafeResourceFileName(r.Name);
-                    string stem = Path.GetFileNameWithoutExtension(safe);
-                    string ext = Path.GetExtension(safe);
-                    string candidate = safe;
-                    for (int suffix = 2;
-                         usedNames.Contains(candidate) || File.Exists(Path.Combine(dlg.FolderName, candidate));
-                         suffix++)
-                        candidate = $"{stem}_{suffix}{ext}";
-                    usedNames.Add(candidate);
-                    string outputPath = Path.Combine(dlg.FolderName, candidate);
-                    using var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                    output.Write(bytes);
+                    File.WriteAllBytes(temp, resource.GetBytes());
+                    for (int suffix = 1; ; suffix++)
+                    {
+                        string candidate = Path.Combine(directory, suffix == 1 ? safe : $"{stem}_{suffix}{ext}");
+                        try { File.Move(temp, candidate); break; }
+                        catch (IOException) when (Path.Exists(candidate)) { }
+                    }
                     ok++;
                 }
-                catch { fail++; }
+                finally { File.Delete(temp); }
             }
-            return (ok, fail);
-        });
-        StatusText.Text = $"Extracted {ok} resource(s) to {dlg.FolderName}" + (fail > 0 ? $"  ({fail} failed)" : "");
+            catch (Exception) { fail++; }
+        }
+        return (ok, fail);
     }
 
     private static async Task CopyImageRangeAsync(IBinaryImage image, ulong startVa, long count,
@@ -5289,7 +5355,14 @@ public partial class MainWindow : Window
     {
         string s = string.Concat(name.Split(Path.GetInvalidFileNameChars())).Replace(" :: ", "__");
         if (s.Length > 120) s = s[^120..];
-        return s.Length == 0 ? "resource.bin" : s;
+        s = s.TrimEnd(' ', '.');
+        if (s.Length == 0) return "resource.bin";
+        var device = s.Split('.')[0].TrimEnd().ToUpperInvariant();
+        if (device is "CON" or "NUL" or "PRN" or "AUX" or "CONIN$" or "CONOUT$"
+            || device.Length == 4 && (device.StartsWith("COM", StringComparison.Ordinal) || device.StartsWith("LPT", StringComparison.Ordinal))
+                && "123456789¹²³".Contains(device[3]))
+            return "_" + s;
+        return s;
     }
 
     private void OnExportActivate(object sender, MouseButtonEventArgs e)

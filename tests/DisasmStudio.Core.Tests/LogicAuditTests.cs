@@ -8,7 +8,7 @@ using DisasmStudio.Core.Formats;
 using DisasmStudio.Core.IL;
 using DisasmStudio.Debug;
 using DisasmStudio.Debug.Unpacking;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 using Xunit;
 using Architecture = DisasmStudio.Core.Formats.Architecture;
 
@@ -24,7 +24,7 @@ public sealed class LogicAuditTests : IDisposable
         string path = Path.Combine(_dir, Guid.NewGuid() + ".bin"); File.WriteAllBytes(path, bytes);
         return RawImage.Load(path, address, bits, address, arch, null);
     }
-    private static RegExpr R(Register r) => new(X86Model.FromIced(r));
+    private static RegExpr R(Register r) => new(X86Model.FromRegister(r));
     private static LiftedFunction Function(params Stmt[] statements)
     {
         var block = new LiftedBlock { Start = 0x1000, Out = [] }; block.Stmts.AddRange(statements);
@@ -34,6 +34,233 @@ public sealed class LogicAuditTests : IDisposable
     {
         var fn = new Function { Va = image.EntryVa, Name = "test" }; CfgBuilder.Build(image, fn);
         return new Lifter(image, new Dictionary<ulong, string>(), new Dictionary<ulong, ulong[]>()).Lift(fn);
+    }
+
+    [Fact]
+    public void FailedNativeResumePreservesDiagnosticsAndOutputPaths()
+    {
+        Assert.False(DisasmStudio.Debug.Native.TryResumeThread(IntPtr.Zero, out int error));
+        Assert.NotEqual(0, error);
+        var result = new DisasmStudio.Debug.Unpacking.NonInvasiveDumpResult(true, 0, 64, 0, 0, 0, 0, 0, 0,
+            null, "saved.bin", null, "capture complete\n");
+        Assert.Same(result, result.WithResumeStatus(123, 0, null));
+        var messages = new List<string>();
+        var failed = result.WithResumeStatus(123, unchecked((int)0xC0000008), messages.Add);
+        Assert.False(failed.Ok);
+        Assert.Equal("saved.bin", failed.OutputPath);
+        Assert.Contains("C0000008", failed.Error);
+        Assert.Contains(Assert.Single(messages), failed.Log);
+        Assert.Contains("capture complete", failed.Log);
+        var priorFailure = result with { Ok = false, Error = "capture failed" };
+        Assert.Contains("capture failed", priorFailure.WithResumeStatus(123, -1, null).Error);
+    }
+
+    [Fact]
+    public void X86FrameLocalsStayLocalAndArgumentsFollowStackOrder()
+    {
+        using var image = Image([
+            0x55, 0x89, 0xE5,                    // push ebp; mov ebp,esp
+            0x8B, 0x45, 0x10,                    // mov eax,[ebp+0x10]
+            0x03, 0x45, 0x08,                    // add eax,[ebp+8]
+            0x89, 0x45, 0xFC,                    // mov [ebp-4],eax (disp8)
+            0x8B, 0x85, 0xFC, 0xFF, 0xFF, 0xFF,  // mov eax,[ebp-4] (disp32)
+            0xC9, 0xC3], 32, arch: Architecture.X86);
+        var result = AnalysisEngine.Analyze(image);
+        var fn = Decompiler.Decompile(result.FunctionByVa[image.EntryVa], result);
+        string signature = string.Concat(fn.PseudoC[0].Tokens.Select(t => t.Text));
+        Assert.EndsWith("(int arg_8, int arg_10) {", signature);
+        Assert.Contains(fn.PseudoC, line => string.Concat(line.Tokens.Select(t => t.Text)) == "int var_4;");
+    }
+
+    [Theory]
+    [InlineData(32, false)] // [ebp-4]
+    [InlineData(64, true)]  // address override: [ebp-4] in 64-bit code
+    [InlineData(64, false)] // [rbp-4]
+    public void BasedDisplacementUsesEffectiveAddressWidth(int bits, bool addressOverride)
+    {
+        byte[] load = [0x8B, 0x45, 0xFC, 0xC3];
+        using var image = Image(addressOverride ? [0x67, .. load] : load, bits,
+            arch: bits == 64 ? Architecture.X64 : Architecture.X86);
+        var stmt = Assert.IsType<AssignStmt>(Lift(image).Blocks[0].Stmts[0]);
+        var addr = Assert.IsType<LoadExpr>(stmt.Src).Addr;
+        if (addressOverride)
+        {
+            var widen = Assert.IsType<UnaryExpr>(addr);
+            Assert.Equal(UnOp.ZeroExtend, widen.Op);
+            Assert.Equal(8, widen.Width);
+            addr = widen.E;
+        }
+        var address = Assert.IsType<BinExpr>(addr);
+        Assert.Equal(addressOverride ? 4 : bits / 8, address.Width);
+        Assert.Equal(-4, Assert.IsType<Const>(address.R).Value);
+    }
+
+    [Fact]
+    public void X86AbsoluteLoadKeepsUnsignedAddress()
+    {
+        using var image = Image([0xA1, 0xFC, 0xFF, 0xFF, 0xFF, 0xC3], 32, arch: Architecture.X86);
+        var stmt = Assert.IsType<AssignStmt>(Lift(image).Blocks[0].Stmts[0]);
+        Assert.Equal(0xFFFFFFFCL, Assert.IsType<Const>(Assert.IsType<LoadExpr>(stmt.Src).Addr).Value);
+    }
+
+    [Fact]
+    public void RegisterCopiesKeepOneCastAndPreserveSignExtension()
+    {
+        using var image = Image([
+            0x0F, 0xBE, 0xD1, // movsx edx,cl
+            0x89, 0xD0,       // mov eax,edx
+            0xC3], 32, arch: Architecture.X86);
+        var result = AnalysisEngine.Analyze(image);
+        var fn = Decompiler.Decompile(result.FunctionByVa[image.EntryVa], result);
+        Assert.Contains(fn.PseudoC, line =>
+            string.Concat(line.Tokens.Select(t => t.Text)) == "return (uint32_t)(int8_t)(cl);");
+    }
+
+    [Fact]
+    public void OverlappingInstructionStreamsMeetAtTheirActualSuccessor()
+    {
+        // jne enters the immediate of mov eax,0x90909090. Both paths reach ret.
+        using var image = Image([0x75, 1, 0xB8, 0x90, 0x90, 0x90, 0x90, 0xC3]);
+        var fn = new Function { Va = image.EntryVa, Name = "overlap" };
+        CfgBuilder.Build(image, fn);
+        var direct = Assert.Single(fn.Blocks, b => b.Start == 0x1002);
+        var alternate = Assert.Single(fn.Blocks, b => b.Start == 0x1003);
+        Assert.Single(direct.InstrVas);
+        Assert.Equal(4, alternate.InstrVas.Count);
+        Assert.Equal(new CfgEdge(0x1007, EdgeKind.FallThrough), Assert.Single(direct.Out));
+        Assert.Equal(Assert.Single(direct.Out), Assert.Single(alternate.Out));
+    }
+
+    [Theory]
+    [InlineData("equal", true)]
+    [InlineData("carry", true)]
+    [InlineData("taken", true)]
+    [InlineData("repeated", true)]
+    [InlineData("masked-shift", true)]
+    [InlineData("wide-shift", false)]
+    [InlineData("sub-zero", true)]
+    [InlineData("sub-zero-value", false)]
+    [InlineData("unknown", false)]
+    [InlineData("call", false)]
+    [InlineData("join", false)]
+    public void OversizedGraphsOnlyDropProvenImpossiblePaths(string setup, bool recover)
+    {
+        byte[] prefix = setup switch
+        {
+            "equal" => [0x31, 0xC0, 0x75, 6], // xor eax,eax; jne large
+            "carry" => [0x85, 0xC0, 0x72, 6], // test eax,eax; jb large
+            "taken" => [0xF9, 0x72, 2, 0xEB, 6], // stc; jb small; jmp large
+            "repeated" => [0x73, 2, 0x73, 6], // jae small; jae large
+            "masked-shift" => [0xF8, 0xC0, 0xE1, 32, 0x72, 6], // clc; shl cl,32; jb large
+            "wide-shift" => [0xF8, 0x48, 0xC1, 0xE0, 32, 0x72, 6], // a 64-bit shift by 32 changes CF
+            "sub-zero" => [0x83, 0xE8, 0, 0x70, 6], // sub eax,0; jo large
+            "sub-zero-value" => [0x83, 0xE8, 0, 0x74, 6], // ZF still depends on eax
+            "unknown" => [0x72, 6],
+            "call" => [0xF8, 0xE8, 2, 0, 0, 0, 0x72, 6], // returning call loses CF
+            _ => [0x74, 3, 0xF9, 0xEB, 1, 0xF8, 0x72, 6], // both stc and clc reach jb
+        };
+        var bytes = new List<byte>(prefix) { 0xB8, 42, 0, 0, 0, 0xC3 };
+        for (int i = 0; i < 6010; i++) bytes.AddRange([0x74, 0]);
+        bytes.Add(0xC3);
+        using var image = Image(bytes.ToArray());
+        var analysis = AnalysisEngine.Analyze(image);
+        var fn = analysis.FunctionByVa[image.EntryVa];
+        var dc = Decompiler.Decompile(fn, analysis);
+        var lines = dc.PseudoC.Select(l => string.Concat(l.Tokens.Select(t => t.Text))).ToList();
+        Assert.True(fn.Blocks.Count > 6000); // keep the full analysis graph available to other views
+        if (recover)
+        {
+            Assert.Contains("return 0x2A;", lines);
+            Assert.DoesNotContain(lines, line => line.Contains("goto"));
+            Assert.Contains(Decompiler.DecompileToCompilableC(fn, analysis),
+                line => string.Concat(line.Tokens.Select(t => t.Text)) == "return 0x2A;");
+        }
+        else Assert.Contains("too large", Assert.Single(lines));
+    }
+
+    [Fact]
+    public void SmallGraphsOnlyRemoveImpossibleExternalEdges()
+    {
+        foreach (bool known in new[] { false, true })
+        {
+            using var image = Image([known ? (byte)0xF8 : (byte)0x90, 0x72, 0x40, 0xC3]);
+            var analysis = AnalysisEngine.Analyze(image);
+            var decompiled = Decompiler.Decompile(analysis.FunctionByVa[image.EntryVa], analysis);
+            bool hasExternal = decompiled.PseudoC.Any(l => l.Tokens.Any(t => t.Text == "loc_1043"));
+            Assert.Equal(!known, hasExternal);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BoundedSwitchPreservesEverySelector(bool sharedDestination)
+    {
+        // Start with a mov immediate overlapping the true entry so the initial sweep misses cmp.
+        byte[] bytes = new byte[0x30];
+        new byte[] { 0xB8, 0x83, 0xF8, 3, 0x77, 7, 0xFF, 0x24, 0x85, 0x20, 0x10, 0, 0,
+            0xC3, 0xC3, 0xC3 }.CopyTo(bytes, 0);
+        uint[] cases = [0x100E, 0x100E, sharedDestination ? 0x100Eu : 0x100Fu, 0x100E];
+        for (int i = 0; i < cases.Length; i++) BitConverter.GetBytes(cases[i]).CopyTo(bytes, 0x20 + i * 4);
+        string path = Path.Combine(_dir, "switch.bin");
+        File.WriteAllBytes(path, bytes);
+        using var image = RawImage.Load(path, 0x1000, 32, 0x1001, Architecture.X86, null);
+        var aligned = new LinearIndex();
+        foreach (ulong va in new ulong[] { 0x1001, 0x1004, 0x1006 }) aligned.Add(va);
+        Assert.True(JumpTableRecovery.TryRecover(image, aligned, new Disassembler(image), 0x1006, out var fromSweep));
+        Assert.Equal(cases.Select(t => (ulong)t), fromSweep);
+        var analysis = AnalysisEngine.Analyze(image);
+        Assert.Equal(cases.Select(t => (ulong)t), analysis.JumpTables[0x1006]);
+        var fn = analysis.FunctionByVa[image.EntryVa];
+        var decompiled = Decompiler.Decompile(fn, analysis);
+        Assert.Equal(4, decompiled.PseudoC.Count(l => l.Tokens.Any(t => t.Text == "case")));
+        Assert.Equal(cases.Distinct().Count(), fn.Blocks.Single(b => b.Start == 0x1006).Out.Count);
+    }
+
+    [Fact]
+    public void IndirectReentryCanReachBothOutcomesOfTheSameBranch()
+    {
+        using var image = Image([
+            0xB8, 0x0B, 0x10, 0, 0,    // mov eax,0x100B
+            0x85, 0xC9, 0x74, 2,       // test ecx,ecx; jz 0x100B
+            0xFF, 0xE0,                // jmp eax (re-enters 0x100B with ZF clear)
+            0x75, 6,                   // jne second return
+            0xB8, 1, 0, 0, 0, 0xC3,    // mov eax,1; ret
+            0xB8, 2, 0, 0, 0, 0xC3], 32, arch: Architecture.X86);
+        var analysis = AnalysisEngine.Analyze(image);
+        var fn = Decompiler.Decompile(analysis.FunctionByVa[image.EntryVa], analysis);
+        var lines = fn.PseudoC.Select(l => string.Concat(l.Tokens.Select(t => t.Text))).ToArray();
+        Assert.Contains("return 1;", lines);
+        Assert.Contains("return 2;", lines);
+    }
+
+    [Fact]
+    public void IndirectExitKeepsRegisterWriteInConditionalArm()
+    {
+        using var image = Image([
+            0x85, 0xC9, 0x74, 7,    // test ecx,ecx; jz ret
+            0xBA, 42, 0, 0, 0,      // mov edx,42
+            0xFF, 0xE0, 0xC3], 32, arch: Architecture.X86); // jmp eax; ret
+        var analysis = AnalysisEngine.Analyze(image);
+        var fn = Decompiler.Decompile(analysis.FunctionByVa[image.EntryVa], analysis);
+        var lines = fn.PseudoC.Select(l => string.Concat(l.Tokens.Select(t => t.Text))).ToList();
+        int write = lines.IndexOf("edx = 0x2A;");
+        Assert.True(write >= 0 && write < lines.IndexOf("goto *(eax);"));
+    }
+
+    [Fact]
+    public void AddressOverrideWrapsBeforeWideningLeaResult()
+    {
+        using var image = Image([
+            0x31, 0xC0,                      // xor eax,eax
+            0x67, 0x48, 0x8D, 0x40, 0xFC,    // lea rax,[eax-4]
+            0xBA, 0xFC, 0xFF, 0xFF, 0xFF,    // mov edx,0xFFFFFFFC
+            0x48, 0x39, 0xD0, 0x74, 1,       // cmp rax,rdx; je second ret
+            0xC3, 0xC3]);
+        var low = Lift(image);
+        var mid = MediumLifter.Transform(low, image, ArchModel.For(image));
+        Assert.True(Assert.Single(IlEmulator.Run(low, image).Branches).Taken);
+        Assert.True(Assert.Single(IlEmulator.Run(mid, image).Branches).Taken);
     }
 
     [Fact]

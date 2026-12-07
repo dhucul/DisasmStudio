@@ -1,5 +1,6 @@
 using DisasmStudio.Core.Formats;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.Analysis.Signatures;
 
@@ -8,7 +9,7 @@ namespace DisasmStudio.Core.Analysis.Signatures;
 /// prologue matches a known library/runtime signature — and generates signatures from a named binary so
 /// the library can grow from the user's own corpus (a symboled build, or one they've renamed).
 ///
-/// x86/x64 only (it decodes with Iced to mask relocatable operand bytes); ARM/8051 images are left alone.
+/// x86/x64 only (it decodes x86 instructions to mask relocatable operand bytes); ARM/8051 images are left alone.
 /// </summary>
 public static class SignatureMatcher
 {
@@ -18,7 +19,11 @@ public static class SignatureMatcher
     /// updating <paramref name="names"/> and tagging <paramref name="comments"/>. User renames, symbols,
     /// exports and the entry point are never overwritten. No-op when the library is empty.</summary>
     public static int Apply(IBinaryImage image, IReadOnlyList<Function> functions,
-        IDictionary<ulong, string> names, IDictionary<ulong, string> comments, SignatureLibrary library)
+        IDictionary<ulong, string> names, IDictionary<ulong, string> comments, SignatureLibrary library) =>
+        Apply(image, functions, names, comments, library, null);
+
+    internal static int Apply(IBinaryImage image, IReadOnlyList<Function> functions,
+        IDictionary<ulong, string> names, IDictionary<ulong, string> comments, SignatureLibrary library, LinearIndex? listing)
     {
         if (library.Count == 0 || image.IsArm || image.Is8051) return 0;
         int bits = image.Bitness;
@@ -26,18 +31,88 @@ public static class SignatureMatcher
         foreach (var fn in functions)
         {
             // Only fill in machine placeholders (sub_XXXX). A symbol/export/user rename stays authoritative.
-            if (names.TryGetValue(fn.Va, out var cur) && !IsPlaceholder(cur, fn.Va)) continue;
+            if (HasName(fn, names)) continue;
             var code = image.ReadBytesAtVa(fn.Va, SigBytes);
             if (code.Length < 4) continue;
             var match = library.Match(code, bits);
             if (match is null) continue;
             names[fn.Va] = match.Name;
             fn.Name = match.Name;
-            comments[fn.Va] = $"library function (sig: {match.Name})";
+            AppendComment(comments, fn.Va, $"library function (sig: {match.Name})");
             applied++;
         }
-        return applied;
+        return applied + (library.HasFlirtPatterns ? ApplyFlirt(image, functions, names, comments, library, listing) : 0);
     }
+
+    private static int ApplyFlirt(IBinaryImage image, IReadOnlyList<Function> functions, IDictionary<ulong, string> names,
+        IDictionary<ulong, string> comments, SignatureLibrary library, LinearIndex? listing)
+    {
+        int applied = 0;
+        var decoder = new Disassembler(image);
+        IReadOnlyList<Function> remaining = functions;
+        int previous;
+        do
+        {
+            previous = applied;
+            var deferred = new List<Function>();
+            foreach (var fn in remaining)
+            {
+                if (HasName(fn, names)) continue;
+                if (listing is not null && !IsCodeAt(fn.Va)) continue;
+                var head = image.ReadBytesAtVa(fn.Va, FlirtPattern.HeadSize);
+                var match = library.MatchFlirt(image, fn.Va, head, offset => Resolve(fn.Va + (ulong)offset));
+                if (match.Name is { } name)
+                {
+                    names[fn.Va] = name;
+                    fn.Name = name;
+                    string label = $"FLIRT library function {name}";
+                    comments[fn.Va] = comments.TryGetValue(fn.Va, out var comment) ? $"{comment} · {label}" : label;
+                    applied++;
+                }
+                else if (match.Deferred && listing is not null) deferred.Add(fn);
+            }
+            remaining = deferred;
+        } while (applied > previous && remaining.Count > 0);
+        return applied;
+
+        bool IsCodeAt(ulong va)
+        {
+            if (listing is null) return false;
+            long line = listing.IndexOf(va);
+            return listing.VaAt(line) == va && listing.IsReachableCodeAt(line);
+        }
+
+        string? Resolve(ulong reference)
+        {
+            if (listing is null) return null;
+            long line = listing.IndexOf(reference);
+            ulong va = listing.VaAt(line);
+            if (va > reference || !listing.IsReachableCodeAt(line) || !decoder.TryDecodeAt(va, out var instruction)
+                || reference >= instruction.NextIP)
+                return null;
+
+            var constants = instruction.Constants;
+            if (constants.HasImmediate && va + (ulong)constants.ImmediateOffset == reference
+                && FlowAnalysis.DirectBranchTarget(instruction) is ulong branch)
+                return KnownName(branch);
+            if (constants.HasDisplacement && va + (ulong)constants.DisplacementOffset == reference
+                && (instruction.IsIPRelativeMemoryOperand || instruction.MemoryBase == Register.None && instruction.MemoryIndex == Register.None))
+                return KnownName(instruction.MemoryDisplacement64);
+            return null;
+        }
+
+        string? KnownName(ulong address)
+        {
+            if (image.ImportsByIatVa.TryGetValue(address, out var import)) return import.Name;
+            return names.TryGetValue(address, out var name) && !IsPlaceholder(name, address) ? name : null;
+        }
+    }
+
+    private static bool HasName(Function fn, IDictionary<ulong, string> names) =>
+        !IsPlaceholder(fn.Name, fn.Va) || names.TryGetValue(fn.Va, out var name) && !IsPlaceholder(name, fn.Va);
+
+    private static void AppendComment(IDictionary<ulong, string> comments, ulong va, string label) =>
+        comments[va] = comments.TryGetValue(va, out var comment) && comment.Length > 0 ? $"{comment} � {label}" : label;
 
     private static bool IsPlaceholder(string name, ulong va) =>
         name.Length == 0 || name == $"sub_{va:X}" || name == $"loc_{va:X}";
@@ -62,7 +137,7 @@ public static class SignatureMatcher
     }
 
     /// <summary>Build one signature from the bytes at <paramref name="va"/>: decode instructions across the
-    /// window and wildcard each instruction's displacement/immediate byte ranges (via Iced constant offsets),
+    /// window and wildcard each instruction's displacement/immediate byte ranges (via the decoder's constant offsets),
     /// keeping opcode/prefix/modrm bytes fixed. Trailing wildcards are trimmed so specificity isn't inflated.</summary>
     public static Signature? Build(IBinaryImage image, ulong va, int bits, string name)
     {
@@ -73,7 +148,7 @@ public static class SignatureMatcher
         var mask = new bool[n];
         for (int i = 0; i < n; i++) mask[i] = true;   // fixed by default; operand bytes cleared below
 
-        var decoder = Decoder.Create(bits, new ByteArrayCodeReader(bytes), DecoderOptions.None);
+        var decoder = Decoder.Create(bits, new ByteArrayCodeReader(bytes));
         decoder.IP = va;
         int pos = 0;
         while (pos < n)
@@ -83,7 +158,7 @@ public static class SignatureMatcher
             if (instr.IsInvalid || instr.Length == 0) break;   // stop at the first byte we can't decode
             if (pos + instr.Length > n) break;                 // instruction spills past the window — drop it
 
-            var co = decoder.GetConstantOffsets(instr);
+            var co = instr.Constants;
             if (co.HasDisplacement) Wildcard(mask, pos + co.DisplacementOffset, co.DisplacementSize);
             if (co.HasImmediate) Wildcard(mask, pos + co.ImmediateOffset, co.ImmediateSize);
             if (co.HasImmediate2) Wildcard(mask, pos + co.ImmediateOffset2, co.ImmediateSize2);

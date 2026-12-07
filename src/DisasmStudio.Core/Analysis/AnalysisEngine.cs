@@ -3,7 +3,7 @@ using DisasmStudio.Core.Analysis.Signatures;
 using DisasmStudio.Core.Disasm;
 using DisasmStudio.Core.Formats;
 using DisasmStudio.Core.Unpacking;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.Analysis;
 
@@ -68,7 +68,7 @@ public static class AnalysisEngine
         }
         catch { /* packer recognition is best-effort and must never prevent ordinary loading */ }
 
-        // ARM-family images use their own Capstone pipeline, but only after the same packed-PE preparation so
+        // ARM-family images use their own analysis pipeline after the shared packed-PE preparation so
         // an ARM64 UPX payload does not bypass the loader-stub restriction.
         if (image.IsArm)
             return ArmAnalyzer.Analyze(image, progress, token, resultImage, packerVerdict,
@@ -165,7 +165,7 @@ public static class AnalysisEngine
             if (!JumpTableRecovery.TryRecover(image, sweepIndex, dis, jva, out var tgts)) continue;
             jumpTables[jva] = tgts;
             comments[jva] = $"switch ({tgts.Length} cases)";
-            foreach (var t in tgts) { xrefs.Add(jva, t, XrefKind.Jump); branchTargets.Add(t); }
+            foreach (var t in tgts.Distinct()) { xrefs.Add(jva, t, XrefKind.Jump); branchTargets.Add(t); }
         }
 
         // Scan strings now that data-reference targets are known, so executable sections (where some
@@ -203,25 +203,176 @@ public static class AnalysisEngine
         progress?.Report("Mapping reachable code…");
         var ptrTargets = new List<ulong>();
         var ptrSeen = new HashSet<ulong>();
-        foreach (var d in dataTargets) if (image.IsExecutableVa(d) && ptrSeen.Add(d)) ptrTargets.Add(d);
+        var pointerSlotTargets = new Dictionary<ulong, ulong>();
+        var operandSources = new Dictionary<ulong, List<ulong>>();
+        var dataPointers = PointerScanner.CollectCodePointers(image, out var fixups, token: token);
+        foreach (var d in dataTargets)
+        {
+            if (!image.IsExecutableVa(d)) continue;
+            // A data reference to a relocated code-pointer slot inside .text addresses
+            // the table itself. Direct calls, exports and other code roots remain independent.
+            if (fixups?.Contains(d) == true && image.ReadBytesAtVa(d, 4) is { Length: 4 } word)
+            {
+                ulong target = BitConverter.ToUInt32(word);
+                if (image.IsExecutableVa(target))
+                {
+                    pointerSlotTargets.Add(d, target);
+                    continue;
+                }
+            }
+            // In a rebased PE32, reading bytes at a .text address or using a coincidentally
+            // mapped integer does not take a code pointer. Keep the data xref for navigation.
+            if (fixups is not null)
+            {
+                var sources = new List<ulong>();
+                bool hasPush = false;
+                foreach (var reference in xrefs.To(d))
+                {
+                    if (reference.Kind != XrefKind.Data || !dis.TryDecodeAt(reference.From, out var ins)
+                        || !TakesCodeAddress(ins, d, fixups)) continue;
+                    sources.Add(reference.From);
+                    hasPush |= ins.Mnemonic == Mnemonic.Push;
+                }
+                if (sources.Count == 0) continue;
+                if (!hasPush) operandSources.Add(d, sources);
+            }
+            if (ptrSeen.Add(d)) ptrTargets.Add(d);
+        }
         // Code pointers living in data (vtables, callback/jump tables) — reach methods no instruction names.
-        foreach (var d in PointerScanner.CollectCodePointers(image, token: token)) if (ptrSeen.Add(d)) ptrTargets.Add(d);
+        foreach (var d in dataPointers) if (ptrSeen.Add(d)) ptrTargets.Add(d);
         progress?.Report("Analyzing non-returning functions…");
-        var noReturnSeeds = CodeSeeds(image, ptrTargets).Concat(callTargets).Distinct().ToList();
+        var noReturnSeeds = CodeSeeds(image, ptrTargets).Concat(pointerSlotTargets.Values).Concat(callTargets).Distinct().ToList();
         var noReturn = NoReturnAnalyzer.Analyze(image, noReturnSeeds, jumpTables, token);
-        var code = CodeMap.Compute(image, CodeSeeds(image, ptrTargets), jumpTables, noReturn, token);
+        int initialTableCount = jumpTables.Count;
+        void RecordIndirectTransfer(ulong site, ulong[] targets)
+        {
+            bool directSlot = false;
+            if (targets.Length == 1 && dis.TryDecodeAt(site, out var transfer))
+            {
+                if (transfer.FlowControl == FlowControl.IndirectCall)
+                {
+                    ulong callee = targets[0];
+                    xrefs.Add(site, callee, XrefKind.Call);
+                    callTargets.Add(callee);
+                    names.TryAdd(callee, $"sub_{callee:X}");
+                    return;
+                }
+                directSlot = transfer.Op0Kind == OpKind.Memory && transfer.MemoryIndex == Register.None;
+            }
+
+            jumpTables.Add(site, targets);
+            comments[site] = directSlot ? "Resolved indirect jump" : $"switch ({targets.Length} cases)";
+            foreach (var target in targets.Distinct())
+            {
+                xrefs.Add(site, target, XrefKind.Jump);
+                names.TryAdd(target, $"loc_{target:X}");
+            }
+        }
+        // Ghidra's OperandReferenceAnalyzer processes references from defined code units.
+        // Resolve conflicts with an independently decoded instruction before a sweep operand can seed code.
+        // Existing PUSH-based dispatch sequences have their own recovery rules.
+        var deferredEntries = new List<ulong>();
+        if (operandSources.Count != 0)
+        {
+            var initial = CodeMap.Compute(image, CodeSeeds(image, dataPointers), jumpTables, noReturn, token, null, fixups, xrefs);
+            var dataPointerTargets = dataPointers.ToHashSet();
+            ptrTargets.RemoveAll(target =>
+            {
+                if (dataPointerTargets.Contains(target) || !operandSources.TryGetValue(target, out var sources)
+                    || !sources.All(source => initial.IsCode(source) && !initial.IsInstructionStart(source))) return false;
+                deferredEntries.Add(target);
+                ptrSeen.Remove(target);
+                return true;
+            });
+        }
+        var code = CodeMap.Compute(image, CodeSeeds(image, ptrTargets), jumpTables, noReturn, token,
+            RecordIndirectTransfer, fixups, xrefs, trackTransfers: true);
+
+        // A sweep-only reference to an embedded pointer can suggest a missing entry.
+        // If the target already has a path, only live uses of that pointer can widen it.
+        // Descent already followed the uses that are resolved indirect calls or jumps.
+        var inferredRoots = new HashSet<ulong>();
+        foreach (var (slot, target) in pointerSlotTargets)
+            if (!code.IsInstructionStart(target) || xrefs.To(slot).Any(x => x.Kind == XrefKind.Data
+                && code.IsInstructionStart(x.From) && dis.TryDecodeAt(x.From, out var use)
+                && CodeMap.ReadOnlyTransferTarget(image, use, fixups) != target))
+                inferredRoots.Add(target);
+        CodeMap.RecoverPointerRoots(image, code, inferredRoots, jumpTables, noReturn, token, RecordIndirectTransfer, fixups);
+        foreach (ulong target in inferredRoots)
+            if (ptrSeen.Add(target)) ptrTargets.Add(target);
+
+        // A later branch can verify an overlapping operand source. Apply the newly
+        // supported entries until the verified reference set stops growing.
+        if (deferredEntries.Count != 0)
+        {
+            var confirmedEntries = new List<ulong>();
+            do
+            {
+                confirmedEntries.Clear();
+                foreach (ulong target in deferredEntries)
+                {
+                    if (ptrSeen.Contains(target) || !operandSources[target].Any(code.IsInstructionStart)) continue;
+                    ptrSeen.Add(target);
+                    ptrTargets.Add(target);
+                    confirmedEntries.Add(target);
+                }
+                CodeMap.RecoverPointerRoots(image, code, confirmedEntries, jumpTables, noReturn, token, RecordIndirectTransfer, fixups);
+            } while (confirmedEntries.Count != 0 && !token.IsCancellationRequested);
+        }
+
+        var pointerTables = EmbeddedPointerTables.Discover(image, code, fixups, token);
+        bool removedDispatchers = false;
+        if (!pointerTables.IsEmpty)
+            foreach (ulong site in jumpTables.Keys.Where(pointerTables.Contains).ToArray())
+                removedDispatchers |= jumpTables.Remove(site);
 
         // Gap scan: find function prologues in the unmarked .text gaps (chiefly indirectly-called
         // functions — on a CET build these begin with endbr64) and descend from them. Name + list them.
         progress?.Report("Scanning gaps for functions…");
-        var gapFunctions = CodeMap.GapScan(image, code, jumpTables, noReturn, token);
+        var gapFunctions = CodeMap.GapScan(image, code, jumpTables, noReturn, token, RecordIndirectTransfer, pointerTables, fixups);
         foreach (var f in gapFunctions)
         {
             names.TryAdd(f, $"sub_{f:X}");
             ptrTargets.Add(f);
         }
-        if (gapFunctions.Count > 0)
-            noReturn = NoReturnAnalyzer.Analyze(image, noReturnSeeds.Concat(gapFunctions), jumpTables, token);
+        var relocatedData = EmbeddedPointerTables.Discover(image, code, fixups, token, includeIsolated: true);
+        bool recoveredTableBranches = CodeMap.RecoverTableBranches(image, code, dis, jumpTables, noReturn, token,
+            RecordIndirectTransfer, relocatedData, fixups);
+        var observations = RuntimeCodeEvidence.ReadValidated(image, dis, code, fixups, options.RuntimeCodeEvidencePath, warnings, token,
+            out var observedAccesses);
+        if (observations.Count > 0)
+        {
+            progress?.Report($"Applying {observations.Count:N0} runtime instruction observations…");
+            foreach (var (address, observation) in observations) code.Mark(address, observation.Length);
+            foreach (var (address, observation) in observations)
+                if (observation.Source is ulong source && code.IsInstructionStart(source))
+                    code.RecordTransfer(source, address);
+            relocatedData = EmbeddedPointerTables.Discover(image, code, fixups, token, includeIsolated: true);
+        }
+        if (!relocatedData.IsEmpty)
+        {
+            // A speculative relative branch can start just before a confirmed pointer
+            // and use the absolute address as its displacement.
+            bool UsesPointerBytes(ulong site)
+            {
+                if (code.IsInstructionStart(site) || relocatedData.AtOrAfter(site) is not { } table) return false;
+                return table.Start <= site || table.Start - site < 15
+                    && dis.TryDecodeAt(site, out var ins) && FlowAnalysis.DirectBranchTarget(ins).HasValue
+                    && ins.Constants.ImmediateSize == 4 && site + (ulong)ins.Constants.ImmediateOffset == table.Start;
+            }
+
+            xrefs.RemoveFrom(UsesPointerBytes);
+            callTargets.RemoveWhere(va => relocatedData.Contains(va) || !xrefs.To(va).Any(x => x.Kind == XrefKind.Call));
+            foreach (ulong site in jumpTables.Keys.Where(UsesPointerBytes).ToArray())
+                removedDispatchers |= jumpTables.Remove(site);
+            foreach (ulong site in comments.Keys.Where(UsesPointerBytes).ToArray()) comments.Remove(site);
+            var symbols = image.Symbols.Select(s => s.Va).ToHashSet();
+            foreach (var (va, name) in names.Where(n => relocatedData.Contains(n.Key)).ToArray())
+                if (!symbols.Contains(va) && (name == $"loc_{va:X}" || name == $"sub_{va:X}")) names.Remove(va);
+        }
+        if (removedDispatchers || gapFunctions.Count > 0 || recoveredTableBranches || initialTableCount != jumpTables.Count)
+            noReturn = NoReturnAnalyzer.Analyze(image, CodeSeeds(image, ptrTargets).Concat(callTargets).Distinct(), jumpTables, token);
+        noReturn = noReturn.WithCallSites(code.DiscardedReturnCalls);
 
         // Classified linear index: real instructions, with padding / jump tables / literals collapsed
         // into data lines instead of disassembled junk.
@@ -272,11 +423,31 @@ public static class AnalysisEngine
             try { AddFields(PeHeaderLayout.DescribeTls(pe)); } catch { }
             try { AddFields(PeHeaderLayout.DescribeDebug(pe)); } catch { }
         }
+        var dispatchOperands = new HashSet<ulong>();
+        foreach (var operand in X86DispatchRecords.Recover(image, dis, code, observedAccesses, fixups, token))
+        {
+            if (!dispatchOperands.Add(operand.Address)) continue;
+            comments.TryAdd(operand.Address, $"Dispatch record operand (+0x{operand.Offset:X}, reader 0x{operand.Reader:X})");
+            xrefs.Add(operand.Reader, operand.Address, XrefKind.Data);
+        }
         fieldList.Sort((a, b) => a.Va.CompareTo(b.Va));
         var fields = fieldList.ToArray();
 
         progress?.Report("Classifying code vs data…");
-        var linear = BuildClassifiedIndex(image, code, stringByVa, options, fields, token);
+        var selectors = JumpTableRecovery.FindByteSelectors(image, dis, code, jumpTables, token)
+            .Where(selector => relocatedData.AtOrAfter(selector.Start) is not { } pointer || pointer.Start >= selector.End)
+            .OrderBy(selector => selector.Start).ToArray();
+        foreach (var selector in selectors)
+        {
+            comments.TryAdd(selector.Start, $"Switch selector table ({selector.End - selector.Start} entries)");
+            xrefs.Add(selector.Load, selector.Start, XrefKind.Data);
+        }
+        var observedData = ObservedDataRanges(code, observedAccesses, xrefs, token);
+        var linear = BuildClassifiedIndex(image, code, stringByVa, options, fields, dispatchOperands.Order().ToArray(), relocatedData, selectors,
+            fixups, comments, xrefs, observations, observedData, token);
+        foreach (ulong address in observations.Keys)
+            comments[address] = comments.TryGetValue(address, out string? comment)
+                ? $"{comment} · Observed in execution trace" : "Observed in execution trace";
 
         progress?.Report("Identifying functions…");
         var jumpTargets = new HashSet<ulong>();
@@ -289,7 +460,7 @@ public static class AnalysisEngine
         if (SignatureLibrary.Shared.Count > 0)
         {
             progress?.Report("Matching library signatures…");
-            libNamed = SignatureMatcher.Apply(image, functions, names, comments, SignatureLibrary.Shared);
+            libNamed = SignatureMatcher.Apply(image, functions, names, comments, SignatureLibrary.Shared, linear);
         }
 
         progress?.Report($"Done — {functions.Count:N0} functions, {strings.Count:N0} strings, {jumpTables.Count:N0} switches" +
@@ -313,6 +484,20 @@ public static class AnalysisEngine
             Comments = comments,
             Warnings = warnings,
         };
+    }
+
+    private static bool TakesCodeAddress(in Instruction ins, ulong target, HashSet<ulong> fixups)
+    {
+        var c = ins.Constants;
+        if (ins.Mnemonic == Mnemonic.Lea)
+            return ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None &&
+                ins.MemoryDisplacement64 == target && c.DisplacementSize == 4 &&
+                fixups.Contains(ins.IP + (ulong)c.DisplacementOffset);
+
+        if (c.ImmediateSize != 4 || !fixups.Contains(ins.IP + (ulong)c.ImmediateOffset)) return false;
+        for (int i = 0; i < ins.OpCount; i++)
+            if (ins.GetOpKind(i) == OpKind.Immediate32 && ins.GetImmediate(i) == target) return true;
+        return false;
     }
 
     private static Dictionary<ulong, string> BuildNames(IBinaryImage image,
@@ -374,12 +559,15 @@ public static class AnalysisEngine
     /// (in executable sections, classified via the code map) and data runs (referenced strings as one
     /// line; aligned pointers as dd/dq; otherwise db rows ≤16 B) for everything else. Non-executable
     /// sections (and the PE header) the user folded in via <paramref name="options"/> are emitted purely
-    /// as data. Regions are emitted in strictly ascending, non-overlapping VA order — the index is
-    /// binary-searched, so duplicate/out-of-order entries would break navigation.
+    /// as data. Rows are strictly address-ordered, including code with overlapping instruction bytes.
     /// </summary>
     private static LinearIndex BuildClassifiedIndex(IBinaryImage image, CodeBitmap code,
         IReadOnlyDictionary<ulong, FoundString> stringByVa, AnalysisOptions options,
-        (ulong Va, int Size)[] fields, CancellationToken token)
+        (ulong Va, int Size)[] fields, ulong[] dispatchOperands, EmbeddedPointerTables pointerTables,
+        JumpTableRecovery.SelectorTable[] selectors, HashSet<ulong>? fixups,
+        Dictionary<ulong, string> comments, XrefDatabase xrefs,
+        IReadOnlyDictionary<ulong, (int Length, ulong? Source)> observations,
+        IReadOnlyList<(ulong Start, ulong End)> observedData, CancellationToken token)
     {
         var index = new LinearIndex();
         var dis = new Disassembler(image);
@@ -401,28 +589,124 @@ public static class AnalysisEngine
             if (regions[i].End > regions[i + 1].Start)
                 regions[i] = (regions[i].Start, regions[i + 1].Start, regions[i].IsCode);
 
+        int selectorIndex = 0, observedDataIndex = 0, dispatchOperandIndex = 0;
         foreach (var (start, end, isCode) in regions)
         {
             ulong va = start;
+            ulong coveredUntil = start;
             while (va < end)
             {
                 if ((index.Count & 0x3FFFF) == 0 && token.IsCancellationRequested) return index;
-
-                if (isCode && code.IsCode(va))
+                while (selectorIndex < selectors.Length && selectors[selectorIndex].End <= va) selectorIndex++;
+                var nextSelector = selectorIndex < selectors.Length ? selectors[selectorIndex] : (JumpTableRecovery.SelectorTable?)null;
+                if (nextSelector is { } selector && selector.Start <= va)
                 {
-                    if (dis.TryDecodeAt(va, out var ins) && ins.Length > 0) { index.Add(va); va += (ulong)ins.Length; }
-                    else { index.Add(va, isData: true); va++; } // defensive — code map only marks decodable
+                    int size = (int)Math.Min(16UL, Math.Min(end, selector.End) - va);
+                    index.AddSwitchSelectorData(va, size);
+                    va += (ulong)size;
                     continue;
                 }
 
-                if (isCode && code.TryGetUnreachableInstruction(va, out int unreachableLength)
+                if (isCode && code.IsInstructionStart(va))
+                {
+                    if (dis.TryDecodeAt(va, out var ins) && ins.Length > 0)
+                    {
+                        if (image.Bitness == 32 && ins.Mnemonic == Mnemonic.Nop && ins.Length == 1
+                            && va >= coveredUntil && end - va > 2 && code.IsInstructionStart(va + 2)
+                            && !observations.ContainsKey(va) && !observations.ContainsKey(va + 1)
+                            && !xrefs.To(va + 1).Any(x => x.Kind != XrefKind.Data)
+                            && X86AlignmentPadding.IsExceptionHandlerEntry(image, dis, va))
+                        {
+                            index.AddPadding(va, 2, LinearLineKind.HandlerEntryPadding);
+                            va += 2;
+                            continue;
+                        }
+
+                        index.Add(va);
+                        if (va < coveredUntil)
+                        {
+                            string comment = code.TransferSource(va) is ulong source
+                                ? $"Overlapping control-flow entry from 0x{source:X}"
+                                : "Overlapping instruction";
+                            comments.TryAdd(va, comment);
+                        }
+                        coveredUntil = Math.Min(end, Math.Max(coveredUntil, ins.NextIP));
+                        va = code.NextInstructionStart(va + 1, coveredUntil);
+                    }
+                    else { index.Add(va, isData: true); va++; }
+                    continue;
+                }
+
+                var nextTable = pointerTables.AtOrAfter(va);
+                if (nextTable is { } table && table.Start <= va)
+                {
+                    ulong entries = (table.End - table.Start) / EmbeddedPointerTables.EntrySize;
+                    comments.TryAdd(table.Start, entries switch
+                    {
+                        1 => "Relocated pointer",
+                        2 => "Relocated pointers (2 entries)",
+                        _ => $"Pointer table ({entries} entries)",
+                    });
+                    ulong tableEnd = Math.Min(table.End, end);
+                    while (tableEnd - va >= EmbeddedPointerTables.EntrySize)
+                    {
+                        if (token.IsCancellationRequested) return index;
+                        index.Add(va, LinearLineKind.PointerData);
+                        var entry = image.ReadBytesAtVa(va, EmbeddedPointerTables.EntrySize);
+                        if (entry.Length == EmbeddedPointerTables.EntrySize)
+                            xrefs.Add(va, BitConverter.ToUInt32(entry), XrefKind.Data);
+                        va += EmbeddedPointerTables.EntrySize;
+                    }
+                    if (va < tableEnd) { index.Add(va, isData: true); va = tableEnd; }
+                    continue;
+                }
+
+                ulong dataEnd = Math.Min(Math.Min(end, nextTable?.Start ?? end), nextSelector?.Start ?? end);
+                while (observedDataIndex < observedData.Count && observedData[observedDataIndex].End <= va)
+                    observedDataIndex++;
+                if (observedDataIndex < observedData.Count)
+                {
+                    var observed = observedData[observedDataIndex];
+                    if (observed.Start <= va)
+                    {
+                        int length = (int)Math.Min(4UL, Math.Min(dataEnd, observed.End) - va);
+                        index.AddObservedData(va, length);
+                        va += (ulong)length;
+                        continue;
+                    }
+                    dataEnd = Math.Min(dataEnd, observed.Start);
+                }
+
+                while (dispatchOperandIndex < dispatchOperands.Length && dispatchOperands[dispatchOperandIndex] < va)
+                    dispatchOperandIndex++;
+                if (dispatchOperandIndex < dispatchOperands.Length)
+                {
+                    ulong operandStart = dispatchOperands[dispatchOperandIndex];
+                    if (operandStart > va) dataEnd = Math.Min(dataEnd, operandStart);
+                    else if (dataEnd - va >= sizeof(uint))
+                    {
+                        index.Add(va, LinearLineKind.DispatchOperandData);
+                        va += sizeof(uint);
+                        continue;
+                    }
+                }
+                ulong gapEnd = isCode ? code.NextInstructionStart(va, dataEnd) : dataEnd;
+                ulong alignmentStart = isCode && (gapEnd == end || code.IsInstructionStart(gapEnd))
+                    ? X86AlignmentPadding.FindStart(image, code, va, gapEnd, fixups) : gapEnd;
+                if (isCode && selectorIndex > 0 && selectors[selectorIndex - 1].End == va && nextTable?.Start == gapEnd
+                    && X86AlignmentPadding.IsSelectorTablePadding(image, code, va, gapEnd, fixups)
+                    && !Enumerable.Range(0, (int)(gapEnd - va)).Any(offset => xrefs.To(va + (ulong)offset).Any()))
+                    alignmentStart = va;
+
+                if (isCode && va < alignmentStart && code.TryGetUnreachableInstruction(va, out int unreachableLength)
                     && dis.TryDecodeAt(va, out var unreachable)
                     && unreachable.Length == unreachableLength
                     && va <= ulong.MaxValue - (ulong)unreachableLength)
                 {
                     ulong unreachableEnd = va + (ulong)unreachableLength;
                     bool interiorHasCode = code.NextCode(va, unreachableEnd) != unreachableEnd;
-                    if (!interiorHasCode && unreachableEnd <= end && code.IsCode(unreachableEnd))
+                    if (!interiorHasCode && unreachableEnd <= alignmentStart
+                        && code.IsCode(unreachableEnd))
                     {
                         index.AddUnreachable(va);
                         va = unreachableEnd;
@@ -433,11 +717,41 @@ public static class AnalysisEngine
                 // Data run: a code section's gap stops at the next code byte; a data region runs to its end.
                 // Parsed structure fields (header / .pdata / .reloc) inside the run are emitted at their own
                 // boundaries; everything else falls to strings / dd-dq pointers / db rows.
-                ulong gapEnd = isCode ? code.NextCode(va, end) : end;
-                EmitData(index, image, stringByVa, fields, ref va, gapEnd, token);
+                EmitData(index, image, stringByVa, fields, ref va, alignmentStart, token);
+                while (va < gapEnd && !token.IsCancellationRequested)
+                {
+                    int length = (int)Math.Min(16UL, gapEnd - va);
+                    index.AddPadding(va, length);
+                    va += (ulong)length;
+                }
+                if (token.IsCancellationRequested) return index;
             }
         }
         return index;
+    }
+
+    private static List<(ulong Start, ulong End)> ObservedDataRanges(CodeBitmap code,
+        List<RuntimeCodeEvidence.DataAccess> accesses, XrefDatabase xrefs, CancellationToken token)
+    {
+        var bytes = new HashSet<ulong>();
+        var boundaries = new HashSet<ulong>();
+        foreach (var access in accesses)
+        {
+            token.ThrowIfCancellationRequested();
+            xrefs.Add(access.Source, access.Start, XrefKind.Data);
+            boundaries.Add(access.Start);
+            boundaries.Add(access.End);
+            for (ulong address = access.Start; address < access.End; address++)
+                if (!code.IsCode(address)) bytes.Add(address);
+        }
+        var ranges = new List<(ulong Start, ulong End)>();
+        foreach (ulong address in bytes.Order())
+        {
+            if (ranges.Count > 0 && ranges[^1].End == address && !boundaries.Contains(address))
+                ranges[^1] = (ranges[^1].Start, address + 1);
+            else ranges.Add((address, address + 1));
+        }
+        return ranges;
     }
 
     /// <summary>Emit one data run [va, end) as lines. A parsed structure field (from <paramref name="fields"/>,

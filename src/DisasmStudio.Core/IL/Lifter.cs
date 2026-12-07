@@ -1,7 +1,7 @@
 using DisasmStudio.Core.Analysis;
 using DisasmStudio.Core.Disasm;
 using DisasmStudio.Core.Formats;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.IL;
 
@@ -14,10 +14,10 @@ namespace DisasmStudio.Core.IL;
 /// "definition" (compare / test / result-vs-zero) that the following <c>jcc</c>/<c>setcc</c>/
 /// <c>cmovcc</c> turns into a real comparison expression — the standard decompiler trick.
 /// </summary>
-public sealed class Lifter : ILifter
+public sealed partial class Lifter : ILifter
 {
     private enum FlagSource { None, Compare, Test, Result }
-    private readonly record struct FlagDef(FlagSource Source, Expr Left, Expr Right);
+    private readonly record struct FlagDef(FlagSource Source, Expr Left, Expr Right, ApxFlags? Detailed = null);
 
     private readonly IBinaryImage _image;
     private readonly IReadOnlyDictionary<ulong, string> _names;
@@ -52,8 +52,8 @@ public sealed class Lifter : ILifter
     private static Register AxW(int w) => w switch { 1 => Register.AL, 2 => Register.AX, 4 => Register.EAX, _ => Register.RAX };
     private static Register DxW(int w) => w switch { 1 => Register.AH, 2 => Register.DX, 4 => Register.EDX, _ => Register.RDX };
 
-    // Build a neutral register node from an Iced register (name/width/tag preserved via the x86 model).
-    private static RegExpr R(Register r) => new(X86Model.FromIced(r));
+    // Build a neutral register node from an x86 register (name/width/tag preserved via the x86 model).
+    private static RegExpr R(Register r) => new(X86Model.FromRegister(r));
 
     /// <summary>Lift a function (its CFG must already be built) into Low IL form.</summary>
     public LiftedFunction Lift(Function fn)
@@ -66,8 +66,20 @@ public sealed class Lifter : ILifter
             _flag = default;   // flags don't carry meaningfully across block boundaries
             foreach (var va in bb.InstrVas)
             {
+                if (bb.ProvenBranchTarget is ulong target && va == bb.InstrVas[^1])
+                {
+                    lb.Stmts.Add(new GotoStmt { Va = va, Target = target });
+                    continue;
+                }
                 if (!_dis.TryDecodeAt(va, out var ins)) continue;
-                LiftOne(va, ins, lb.Stmts);
+                if (ins.FlowControl == FlowControl.IndirectBranch && !_is64 && fn.Blocks.Count == 1
+                    && fn.EntryVa == fn.Va && !_jumpTables.ContainsKey(va) && IsVirtualDispatchThunk(bb, ins))
+                {
+                    // ECX is the receiver at the transfer, including any subobject adjustment.
+                    var call = new CallExpr(Operand(ins, 0, Ptr), [R(Register.ECX)], null);
+                    lb.Stmts.Add(new ReturnStmt { Va = va, Value = call });
+                }
+                else LiftOne(va, ins, lb.Stmts);
             }
             blocks.Add(lb);
         }
@@ -78,9 +90,66 @@ public sealed class Lifter : ILifter
         return lf;
     }
 
+    // Recognise a leaf wrapper that loads a vtable from the receiver, then jumps to a
+    // pointer-sized slot, either directly or through EAX. Other indirect jumps stay opaque.
+    private bool IsVirtualDispatchThunk(BasicBlock block, in Instruction jump)
+    {
+        var sites = block.InstrVas;
+        if (sites.Count is < 2 or > 8 || jump.Code != Code.Jmp_rm32
+            || jump.IP != sites[^1]) return false;
+        int i = sites.Count - 2;
+        Instruction slot = jump;
+        if (jump.Op0Kind == OpKind.Register)
+        {
+            if (jump.Op0Register != Register.EAX || i == 0 || !_dis.TryDecodeAt(sites[i--], out slot)
+                || !LoadsRegister(slot, Register.EAX)) return false;
+        }
+        if (!FlatPointerAt(slot, Register.EAX) || (slot.MemoryDisplacement32 & 3) != 0) return false;
+
+        if (!_dis.TryDecodeAt(sites[i--], out var load)) return false;
+        uint receiverOffset = 0;
+        if (load.Mnemonic == Mnemonic.Add && load.Op0Kind == OpKind.Register && load.Op0Register == Register.ECX
+            && load.Op1Kind is OpKind.Immediate8to32 or OpKind.Immediate32)
+        {
+            receiverOffset = (uint)load.GetImmediate(1);
+            if (i < 0 || !_dis.TryDecodeAt(sites[i--], out load)) return false;
+        }
+        if (!LoadsRegister(load, Register.EAX) || !FlatPointerAt(load, Register.ECX)
+            || load.MemoryDisplacement32 != receiverOffset) return false;
+
+        // Optional receiver setup is a chain of pointer loads rooted in the incoming ECX.
+        var receiver = Register.ECX;
+        for (int j = 0; j <= i; j++)
+        {
+            if (!_dis.TryDecodeAt(sites[j], out var setup) || !FlatPointerAt(setup, receiver)
+                || setup.Op0Register is not (Register.ECX or Register.EAX)
+                || !LoadsRegister(setup, setup.Op0Register)) return false;
+            receiver = setup.Op0Register;
+        }
+        return receiver == Register.ECX;
+    }
+
+    private static bool LoadsRegister(in Instruction ins, Register dest) =>
+        ins.Code == Code.Mov_r32_rm32 && ins.Op0Register == dest && ins.Op1Kind == OpKind.Memory;
+
+    private static bool FlatPointerAt(in Instruction ins, Register bas) =>
+        ins.MemoryBase == bas && ins.MemoryIndex == Register.None && ins.MemorySize.GetSize() == 4
+        && ins.SegmentPrefix is Register.None or Register.DS;
+
     private void LiftOne(ulong va, in Instruction ins, List<Stmt> outp)
     {
         void Emit(Stmt s) { s.Va = va; outp.Add(s); }
+
+        if ((ins.UsesApxEvex || ins.UsesRex2) && !ins.HasLockPrefix && LiftApx(ins, Emit))
+            return;
+        if (!ins.UsesApxEvex && !ins.UsesRex2 && LiftX86Hardware(ins, Emit))
+            return;
+        if (ins.UsesApxEvex || ins.UsesRex2 && ins.HasLockPrefix)
+        {
+            Emit(new AsmStmt { Text = _fmt.FormatText(ins) });
+            if (ins.RflagsModified != RflagsBits.None) _flag = default;
+            return;
+        }
 
         switch (ins.Mnemonic)
         {
@@ -99,17 +168,35 @@ public sealed class Lifter : ILifter
                 break;
 
             case Mnemonic.Push:
-                // Store the operand at [sp - Ptr] BEFORE adjusting sp, so `push rsp` pushes the original sp.
-                Emit(new AssignStmt { Dest = new LoadExpr(new BinExpr(BinOp.Sub, R(Sp), new Const(Ptr, Ptr), Ptr), Ptr), Src = Operand(ins, 0, Ptr) });
-                Emit(new AssignStmt { Dest = R(Sp), Src = new BinExpr(BinOp.Sub, R(Sp), new Const(Ptr, Ptr), Ptr) });
+            {
+                int width = ins.UsesRex2 ? DestWidth(ins) : Ptr;
+                // Store before adjusting sp, so push rsp pushes the original sp.
+                var nextSp = new BinExpr(BinOp.Sub, R(Sp), new Const(width, Ptr), Ptr);
+                var pushed = ins.UsesRex2 ? ApxOperand(ins, 0, width) : Operand(ins, 0, width);
+                Emit(new AssignStmt { Dest = new LoadExpr(nextSp, width), Src = pushed, MustExecute = ins.UsesRex2 });
+                Emit(new AssignStmt { Dest = R(Sp), Src = nextSp, MustExecute = ins.UsesRex2 });
                 break;
+            }
 
             case Mnemonic.Pop:
-                Emit(new AssignStmt { Dest = Operand(ins, 0, Ptr), Src = new LoadExpr(R(Sp), Ptr) });
+            {
+                int width = ins.UsesRex2 ? DestWidth(ins) : Ptr;
+                var load = new LoadExpr(R(Sp), width);
+                var nextSp = new BinExpr(BinOp.Add, R(Sp), new Const(width, Ptr), Ptr);
+                if (ins.UsesRex2)
+                {
+                    var value = CaptureApx(load, Emit);
+                    // An SP-based memory destination uses the updated SP, and a register destination can overwrite SP.
+                    Emit(new AssignStmt { Dest = R(Sp), Src = nextSp, MustExecute = true });
+                    Emit(new AssignStmt { Dest = ApxOperand(ins, 0, width), Src = value, MustExecute = true });
+                    break;
+                }
+                Emit(new AssignStmt { Dest = Operand(ins, 0, width), Src = load });
                 // `pop rsp` loads rsp directly — the +Ptr is overridden; only adjust sp when popping another reg.
                 if (!(ins.Op0Kind == OpKind.Register && ins.Op0Register == Sp))
-                    Emit(new AssignStmt { Dest = R(Sp), Src = new BinExpr(BinOp.Add, R(Sp), new Const(Ptr, Ptr), Ptr) });
+                    Emit(new AssignStmt { Dest = R(Sp), Src = nextSp });
                 break;
+            }
 
             case Mnemonic.Add: Arith(BinOp.Add, ins, Emit); break;
             case Mnemonic.Sub: Arith(BinOp.Sub, ins, Emit); break;
@@ -202,7 +289,16 @@ public sealed class Lifter : ILifter
                 DefineFlags(FlagSource.Test, Operand(ins, 0, DestWidth(ins)), Operand(ins, 1, DestWidth(ins)), Emit);
                 break;
 
-            case Mnemonic.Nop or Mnemonic.Endbr64 or Mnemonic.Endbr32 or Mnemonic.Pause or Mnemonic.Fnop:
+            case Mnemonic.Clc or Mnemonic.Stc or Mnemonic.Cmc:
+                var flags = CurrentApxFlags();
+                SetApxFlags(flags with { Carry = ins.Mnemonic switch
+                {
+                    Mnemonic.Clc => ApxBool(false), Mnemonic.Stc => ApxBool(true), _ => ApxNot(flags.Carry),
+                } });
+                Emit(new NopStmt());
+                break;
+
+            case Mnemonic.Nop or Mnemonic.Reservednop or Mnemonic.Endbr64 or Mnemonic.Endbr32 or Mnemonic.Pause or Mnemonic.Fnop:
                 Emit(new NopStmt());
                 break;
 
@@ -224,13 +320,20 @@ public sealed class Lifter : ILifter
                 Emit(new ReturnStmt { Value = R(Ax) });
                 break;
 
-            case Mnemonic.Jmp:
+            case Mnemonic.Jmp or Mnemonic.Jmpabs:
                 if (FlowAnalysis.DirectBranchTarget(ins) is ulong jt)
                     Emit(new GotoStmt { Target = jt });
+                else if (StaticPointerSlot(ins) is ulong slot && _image.ImportsByIatVa.TryGetValue(slot, out var import))
+                    Emit(new ReturnStmt { Value = new CallExpr(new SymExpr(slot, import.Name), [], import.Name) });
                 else if (_jumpTables.TryGetValue(va, out var cases))
                     Emit(new SwitchTermStmt { Value = SwitchSelector(ins), Cases = cases });
+                else if (ins.Code == (_is64 ? Code.Jmp_rm64 : Code.Jmp_rm32)
+                    && (ins.Op0Kind == OpKind.Register || (ins.SegmentPrefix is Register.None or Register.DS)
+                        && (ins.MemoryBase == Register.None || ins.MemoryBase.GetSize() == Ptr)
+                        && (ins.MemoryIndex == Register.None || ins.MemoryIndex.GetSize() == Ptr)))
+                    Emit(new IndirectGotoStmt { Target = Operand(ins, 0, Ptr) });
                 else
-                    Emit(new AsmStmt { Text = _fmt.FormatText(ins) });   // unresolved indirect jump
+                    Emit(new AsmStmt { Text = _fmt.FormatText(ins), IsIndirectJump = true });
                 break;
 
             default:
@@ -262,7 +365,14 @@ public sealed class Lifter : ILifter
     {
         var d = Dest(ins);
         int w = DestWidth(ins);
-        emit(new AssignStmt { Dest = d, Src = new BinExpr(op, d, Src1(ins, w), w) });
+        Expr countOrOperand = Src1(ins, w);
+        if (!_is64 && d is RegExpr && (op is BinOp.Shl or BinOp.Shr or BinOp.Sar) && ins.Op1Kind == OpKind.Immediate8)
+        {
+            int count = ins.Immediate8 & 31;
+            if (count == 0) return; // both register and flags retain their previous values
+            countOrOperand = new Const(count, w);
+        }
+        emit(new AssignStmt { Dest = d, Src = new BinExpr(op, d, countOrOperand, w) });
         DefineFlags(FlagSource.Result, d, new Const(0, w), emit);
     }
 
@@ -283,6 +393,14 @@ public sealed class Lifter : ILifter
 
     // ---- call / argument resolution ----
 
+    private ulong? StaticPointerSlot(in Instruction ins)
+    {
+        if (ins.Op0Kind != OpKind.Memory || ins.MemorySize.GetSize() != Ptr
+            || ins.SegmentPrefix is not (Register.None or Register.DS)) return null;
+        if (ins.IsIPRelativeMemoryOperand) return ins.IPRelativeMemoryAddress;
+        return ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None ? ins.MemoryDisplacement64 : null;
+    }
+
     private CallExpr MakeCall(in Instruction ins)
     {
         // Direct call to a known/sub_ target.
@@ -295,11 +413,13 @@ public sealed class Lifter : ILifter
         // Indirect call through an import (IAT) slot.
         if (ins.Op0Kind == OpKind.Memory)
         {
-            ulong addr = ins.IsIPRelativeMemoryOperand ? ins.IPRelativeMemoryAddress : ins.MemoryDisplacement64;
-            if (_image.ImportsByIatVa.TryGetValue(addr, out var imp))
-                return new CallExpr(new SymExpr(addr, imp.Name), [], imp.Name);
-            if (_names.TryGetValue(addr, out var nm))
-                return new CallExpr(new SymExpr(addr, nm), [], nm);
+            if (StaticPointerSlot(ins) is ulong addr)
+            {
+                if (_image.ImportsByIatVa.TryGetValue(addr, out var imp))
+                    return new CallExpr(new SymExpr(addr, imp.Name), [], imp.Name);
+                if (_names.TryGetValue(addr, out var nm))
+                    return new CallExpr(new SymExpr(addr, nm), [], nm);
+            }
             return new CallExpr(new LoadExpr(MemAddr(ins), Ptr), [], null);
         }
         // Indirect call through a register / other operand.
@@ -370,20 +490,28 @@ public sealed class Lifter : ILifter
         if (bas == Register.None && idx == Register.None)
             return _names.TryGetValue(disp, out var n) ? new SymExpr(disp, n) : new Const((long)disp, Ptr);
 
-        Expr? acc = bas != Register.None && bas != Register.RIP && bas != Register.EIP ? R(bas) : null;
-        if (idx != Register.None)
+        int addressWidth = (bas != Register.None ? bas : idx).GetSize();
+        Expr acc;
+        if (idx == Register.None)
+            acc = R(bas);
+        else
         {
             Expr ix = R(idx);
             int scale = ins.MemoryIndexScale;
-            if (scale > 1) ix = new BinExpr(BinOp.Mul, ix, new Const(scale, Ptr), Ptr);
-            acc = acc is null ? ix : new BinExpr(BinOp.Add, acc, ix, Ptr);
+            if (scale > 1) ix = new BinExpr(BinOp.Mul, ix, new Const(scale, addressWidth), addressWidth);
+            acc = bas == Register.None ? ix : new BinExpr(BinOp.Add, R(bas), ix, addressWidth);
         }
         if (disp != 0)
         {
-            Expr de = _names.TryGetValue(disp, out var n) ? new SymExpr(disp, n) : new Const((long)disp, Ptr);
-            acc = acc is null ? de : new BinExpr(BinOp.Add, acc, de, Ptr);
+            // The decoder exposes a displacement modulo the effective address size. For [ebp-4]
+            // this is 0xFFFFFFFC even in 64-bit code with an address-size override.
+            // Absolute operands above already use the unsigned address for symbol lookup.
+            long offset = IntegerSemantics.SignExtend(unchecked((long)disp), addressWidth);
+            Expr de = _names.TryGetValue(disp, out var n) ? new SymExpr(disp, n) : new Const(offset, addressWidth);
+            acc = new BinExpr(BinOp.Add, acc, de, addressWidth);
         }
-        return acc ?? new Const(0, Ptr);
+        // An address-size override wraps the entire calculation before widening to a pointer.
+        return addressWidth < Ptr ? new UnaryExpr(UnOp.ZeroExtend, acc, Ptr) : acc;
     }
 
     private int MemWidth(in Instruction ins)
@@ -397,6 +525,7 @@ public sealed class Lifter : ILifter
     private Expr Condition(ConditionCode cc)
     {
         var f = _flag;
+        if (f.Detailed is { } flags) return ApxCondition(cc, flags);
         if (f.Source == FlagSource.None) return new RawExpr(CcName(cc));
 
         Expr a = f.Left, b = f.Right;

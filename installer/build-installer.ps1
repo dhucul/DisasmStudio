@@ -78,6 +78,11 @@ $exe        = Join-Path $publishDir 'DisasmStudio.exe'
 if (-not (Test-Path $exe)) {
     throw "Publish output not found at $exe. Run without -SkipPublish to build it first."
 }
+foreach ($removedLibrary in 'ClrDebug.dll','ICSharpCode.Decompiler.dll','Gee.External.Capstone.dll','capstone.dll','Iced.dll') {
+    if (Get-ChildItem -LiteralPath $publishDir -Recurse -File -Filter $removedLibrary) {
+        throw "The publish output still contains $removedLibrary. Run without -SkipPublish to regenerate it."
+    }
+}
 
 # --- 2. Locate ISCC.exe (Inno Setup 6) ---
 if (-not $Iscc) {

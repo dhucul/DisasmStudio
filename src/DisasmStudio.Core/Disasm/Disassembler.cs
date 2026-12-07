@@ -1,5 +1,5 @@
 using DisasmStudio.Core.Formats;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.Disasm;
 
@@ -8,28 +8,47 @@ namespace DisasmStudio.Core.Disasm;
 public interface IInstructionDecoder
 {
     bool TryDecodeAt(ulong va, out Instruction instr);
+
+    bool TryDecodeFlowAt(ulong va, out NeutralInsn instruction)
+    {
+        bool found = TryDecodeAt(va, out var native);
+        instruction = found ? FlowAnalysis.Neutral(native) : default;
+        return found;
+    }
 }
 
 /// <summary>
-/// A reusable Iced <see cref="CodeReader"/> over an image, repositioned per instruction via
-/// <see cref="SetWindow"/>. Each window is capped at the longest possible x86/x64 instruction
-/// (16 bytes) and clamped to the end of the backing, so the decoder never reads past the image.
+/// A reusable x86 <see cref="CodeReader"/> over an image, repositioned per instruction via
+/// <see cref="SetWindow"/>. Look up bytes in VA order so file padding and disjoint mappings
+/// cannot supply an instruction tail. The decoder caps each instruction at 15 bytes.
 /// Single-threaded use — create one per <see cref="Disassembler"/>.
 /// </summary>
 internal sealed class ImageWindowReader(IBinaryImage image) : CodeReader
 {
-    private const int WindowSize = 16;
-    private readonly int _length = image.BackingLength;
-    private int _pos;
-    private int _end;
+    private ulong _start;
+    private int _firstOffset;
+    private int _lastIndex;
+    private int _lastByte;
 
-    public void SetWindow(int offset)
+    public void SetWindow(ulong va, int offset)
     {
-        _pos = offset;
-        _end = (int)Math.Min((long)offset + WindowSize, _length);
+        _start = va;
+        _firstOffset = offset;
+        _lastIndex = -1;
     }
 
-    public override int ReadByte() => _pos < _end ? image.ReadByteAtOffset(_pos++) : -1;
+    internal protected override int Peek(int offset)
+    {
+        if (_lastIndex == offset) return _lastByte;
+        int fileOffset = offset == 0 ? _firstOffset
+            : (ulong)offset <= ulong.MaxValue - _start ? image.VaToOffset(_start + (uint)offset) : -1;
+        _lastByte = fileOffset >= 0 ? image.ReadByteAtOffset(fileOffset) : -1;
+        _lastIndex = offset;
+        return _lastByte;
+    }
+
+    // Each TryDecodeAt opens a new window; the reader never streams between instructions.
+    internal protected override void Advance(int length) { }
 }
 
 /// <summary>
@@ -47,7 +66,7 @@ public sealed class Disassembler : IInstructionDecoder
     {
         _image = image;
         _reader = new ImageWindowReader(image);
-        _decoder = Decoder.Create(image.Bitness, _reader, DecoderOptions.None);
+        _decoder = Decoder.Create(image.Bitness, _reader);
     }
 
     /// <summary>Decode the instruction at <paramref name="va"/>; false if unmapped or undecodable.</summary>
@@ -55,16 +74,33 @@ public sealed class Disassembler : IInstructionDecoder
     {
         int off = _image.VaToOffset(va);
         if (off < 0) { instr = default; return false; }
-        _reader.SetWindow(off);
+        return TryReadInstruction(off, va, out instr);
+    }
+
+    private bool TryReadInstruction(int offset, ulong va, out Instruction instruction)
+    {
+        _reader.SetWindow(va, offset);
         _decoder.IP = va;
-        _decoder.Decode(out instr);
-        return !instr.IsInvalid && instr.Length > 0;
+        _decoder.Decode(out instruction);
+        return !instruction.IsInvalid && instruction.Length > 0;
     }
 }
 
 /// <summary>Static helpers shared by the analysis passes and the views.</summary>
 public static class FlowAnalysis
 {
+    internal static NeutralInsn Neutral(in Instruction instruction) => new(instruction.Length, instruction.FlowControl switch
+    {
+        FlowControl.ConditionalBranch => FlowKind.CondJump,
+        FlowControl.UnconditionalBranch => FlowKind.Jump,
+        FlowControl.IndirectBranch => FlowKind.IndirectJump,
+        FlowControl.Call => FlowKind.Call,
+        FlowControl.IndirectCall => FlowKind.IndirectCall,
+        FlowControl.Return => FlowKind.Ret,
+        FlowControl.Interrupt or FlowControl.Exception => FlowKind.Interrupt,
+        _ => FlowKind.Seq,
+    }, DirectBranchTarget(instruction));
+
     /// <summary>The target VA of a direct jmp/jcc/call, or null for indirect/non-branch flow.</summary>
     public static ulong? DirectBranchTarget(in Instruction instr) =>
         instr.FlowControl is FlowControl.Call or FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
@@ -80,6 +116,16 @@ public static class FlowAnalysis
         FlowControl.UnconditionalBranch or FlowControl.ConditionalBranch or FlowControl.IndirectBranch
         or FlowControl.Return or FlowControl.Interrupt or FlowControl.Exception;
 
+    internal static string? ImportedBranchName(IBinaryImage image, in Instruction ins)
+    {
+        if (ins.Mnemonic is not (Mnemonic.Call or Mnemonic.Jmp) || ins.Op0Kind != OpKind.Memory)
+            return null;
+
+        ulong slot = ins.IsIPRelativeMemoryOperand ? ins.IPRelativeMemoryAddress
+            : ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None ? ins.MemoryDisplacement64 : 0;
+        return slot != 0 && image.ImportsByIatVa.TryGetValue(slot, out var import) ? import.Name : null;
+    }
+
     private static bool IsImmediate(OpKind kind) => kind is
         OpKind.Immediate8 or OpKind.Immediate8_2nd or OpKind.Immediate16 or
         OpKind.Immediate32 or OpKind.Immediate64 or OpKind.Immediate8to16 or
@@ -93,6 +139,7 @@ public static class FlowAnalysis
             var kind = instr.GetOpKind(i);
             if (kind == OpKind.Memory)
             {
+                if (instr.IsNop) continue;
                 ulong addr;
                 if (instr.IsIPRelativeMemoryOperand) addr = instr.IPRelativeMemoryAddress;
                 else if (instr.MemoryBase == Register.None && instr.MemoryIndex == Register.None) addr = instr.MemoryDisplacement64;

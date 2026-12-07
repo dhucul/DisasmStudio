@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO;
 using System.Text;
+using DisasmStudio.Core.Formats;
 
 namespace DisasmStudio.Core.Analysis.Signatures;
 
@@ -44,7 +45,7 @@ public sealed class Signature
         line = line.Trim();
         if (line.Length == 0 || line[0] == '#') return null;
         var parts = line.Split('|');
-        if (parts.Length != 3) return null;
+        if (parts.Length != 3 || string.IsNullOrWhiteSpace(parts[0])) return null;
         if (!int.TryParse(parts[1], out int bits) || (bits != 32 && bits != 64)) return null;
         if (ParsePattern(parts[2]) is not var (pat, mask)) return null;
         if (pat.Length == 0) return null;
@@ -54,7 +55,7 @@ public sealed class Signature
         return new Signature { Name = parts[0], Bits = bits, Pattern = pat, Mask = mask, FixedCount = fixedCount };
     }
 
-    private static (byte[] Pattern, bool[] Mask)? ParsePattern(string p)
+    internal static (byte[] Pattern, bool[] Mask)? ParsePattern(string p)
     {
         if (p.Length == 0 || p.Length % 2 != 0) return null;
         int n = p.Length / 2;
@@ -64,7 +65,7 @@ public sealed class Signature
         {
             string h = p.Substring(i * 2, 2);
             if (h == "..") { mask[i] = false; pat[i] = 0; }
-            else if (byte.TryParse(h, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var b)) { mask[i] = true; pat[i] = b; }
+            else if (byte.TryParse(h, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var b)) { mask[i] = true; pat[i] = b; }
             else return null;
         }
         return (pat, mask);
@@ -81,6 +82,9 @@ public sealed class SignatureLibrary
 {
     private readonly Dictionary<byte, List<Signature>> _byFirst = [];
     private readonly List<Signature> _wildcardFirst = [];
+    private readonly Dictionary<(int Bits, byte First), List<FlirtPattern>> _flirtByFirst = [];
+    private readonly Dictionary<int, List<FlirtPattern>> _flirtWildcardFirst = [];
+    internal bool HasFlirtPatterns => _flirtByFirst.Count != 0 || _flirtWildcardFirst.Count != 0;
     public int Count { get; private set; }
 
     public void Add(Signature s)
@@ -98,6 +102,65 @@ public sealed class SignatureLibrary
     {
         foreach (var line in text.Split('\n'))
             if (Signature.Parse(line) is { } s) Add(s);
+    }
+
+    public int LoadFlirtPatterns(TextReader reader, int bits)
+    {
+        if (bits is not (32 or 64)) throw new ArgumentOutOfRangeException(nameof(bits));
+        int loaded = 0;
+        while (reader.ReadLine() is { } line)
+        {
+            line = line.Trim();
+            if (line == "---") break;
+            if (line.Length == 0 || line[0] is '#' or ';' || FlirtPattern.Parse(line, bits) is not { } pattern) continue;
+            if (pattern.HeadMask[0]) AddPattern(_flirtByFirst, (bits, pattern.Head[0]), pattern);
+            else AddPattern(_flirtWildcardFirst, bits, pattern);
+            loaded++;
+            Count++;
+        }
+        return loaded;
+
+        static void AddPattern<TKey>(Dictionary<TKey, List<FlirtPattern>> groups, TKey key, FlirtPattern pattern)
+            where TKey : notnull
+        {
+            if (!groups.TryGetValue(key, out var group)) groups.Add(key, group = []);
+            group.Add(pattern);
+        }
+    }
+
+    internal (string? Name, bool Deferred) MatchFlirt(IBinaryImage image, ulong va, byte[] head,
+        Func<int, string?> referenceName)
+    {
+        if (head.Length == 0) return default;
+        string? name = null;
+        bool ambiguous = false, deferred = false;
+        byte[]? body = null;
+        if (_flirtByFirst.TryGetValue((image.Bitness, head[0]), out var bucket)) Consider(bucket);
+        if (_flirtWildcardFirst.TryGetValue(image.Bitness, out var wildcard)) Consider(wildcard);
+        return (ambiguous || deferred ? null : name, deferred && !ambiguous);
+
+        void Consider(List<FlirtPattern> patterns)
+        {
+            foreach (var pattern in patterns)
+            {
+                if (!pattern.HeadMatches(head)) continue;
+                if (pattern.ReadLength > head.Length && (body is null || body.Length < pattern.ReadLength))
+                    body = image.ReadBytesAtVa(va, pattern.ReadLength);
+                if (!pattern.BodyMatches(body ?? head)) continue;
+
+                bool missing = false, contradicted = false;
+                foreach (var (offset, expected) in pattern.References)
+                {
+                    string? actual = referenceName(offset);
+                    if (actual is null) missing = true;
+                    else if (!string.Equals(actual, expected, StringComparison.Ordinal)) { contradicted = true; break; }
+                }
+                if (contradicted) continue;
+                if (missing) { deferred = true; continue; }
+                if (name is null) name = pattern.Name;
+                else if (name != pattern.Name) ambiguous = true;
+            }
+        }
     }
 
     /// <summary>The most-specific signature (most fixed bytes) matching <paramref name="code"/> for the given
@@ -141,10 +204,24 @@ public sealed class SignatureLibrary
         try
         {
             if (Directory.Exists(dir))
+            {
                 foreach (var file in Directory.EnumerateFiles(dir, "*.sig"))
                     try { lib.LoadText(File.ReadAllText(file)); } catch { /* skip an unreadable file */ }
+                LoadFlirt("x86", 32);
+                LoadFlirt("x64", 64);
+            }
         }
         catch { /* no directory / access denied → empty library (matching is simply a no-op) */ }
         return lib;
+
+        void LoadFlirt(string folder, int bits)
+        {
+            string path = Path.Combine(dir, folder);
+            if (!Directory.Exists(path)) return;
+            foreach (var file in Directory.EnumerateFiles(path, "*.pat"))
+                try { using var reader = File.OpenText(file); lib.LoadFlirtPatterns(reader, bits); }
+                catch (IOException) { /* skip unreadable file */ }
+                catch (UnauthorizedAccessException) { /* skip unreadable file */ }
+        }
     }
 }

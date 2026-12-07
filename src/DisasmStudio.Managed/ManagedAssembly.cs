@@ -1,78 +1,52 @@
 using System.Reflection.Metadata;
+using System.Runtime.InteropServices;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
-using DisasmStudio.Core.Disasm;
 using DisasmStudio.Core.Formats;
 using DisasmStudio.Core.IL;
-using ICSharpCode.Decompiler;
-using ICSharpCode.Decompiler.CSharp;
-using ICSharpCode.Decompiler.CSharp.OutputVisitor;
-using ICSharpCode.Decompiler.CSharp.Syntax;
-using ICSharpCode.Decompiler.Disassembler;
-using ICSharpCode.Decompiler.Metadata;
-using ICSharpCode.Decompiler.TypeSystem;
 
 namespace DisasmStudio.Managed;
 
-/// <summary>
-/// The managed-analysis model for a .NET assembly: a type/member tree, on-demand C# and IL for any node, the
-/// assembly metadata, and its extractable embedded resources. Wraps ICSharpCode.Decompiler (the ILSpy engine)
-/// and is the only type in the app that references it — the WPF layer talks to this via plain records
-/// (<see cref="ManagedTypeNode"/> etc.), so the decompiler dependency stays isolated in this project.
-///
-/// Decompilation is not thread-safe in ICSharpCode, so every decompile/disassemble call is serialised on
-/// <see cref="_gate"/>; callers still invoke on a background thread so the UI never blocks.
-/// </summary>
+/// <summary>Managed assembly metadata, resources, IL listings and recovered C# over a prefetched PE image.</summary>
 public sealed class ManagedAssembly : IDisposable
 {
-    private readonly PEFile _pe;
-    private readonly CSharpDecompiler _decompiler;
-    private readonly DecompilerSettings _settings;
+    private readonly PEReader _pe;
+    private readonly ManagedMetadata _csharp;
+    private readonly ManagedMetadata _il;
     private readonly object _gate = new();
+    private readonly Dictionary<int, ManagedTypeNode> _methods = [];
+    private readonly Dictionary<int, TypeDefinitionHandle> _memberOwners = [];
     private ManagedTypeNode? _root;
 
     public AssemblyMetadata Metadata { get; }
     public IReadOnlyList<ManagedResourceEntry> Resources { get; }
 
-    private ManagedAssembly(PEFile pe, CSharpDecompiler decompiler, DecompilerSettings settings,
-        AssemblyMetadata meta, IReadOnlyList<ManagedResourceEntry> resources)
+    private ManagedAssembly(PEReader pe, ManagedMetadata metadata, AssemblyMetadata assembly, IReadOnlyList<ManagedResourceEntry> resources)
     {
         _pe = pe;
-        _decompiler = decompiler;
-        _settings = settings;
-        Metadata = meta;
+        _csharp = metadata;
+        _il = new ManagedMetadata(metadata.Reader, il: true);
+        Metadata = assembly;
         Resources = resources;
     }
 
-    /// <summary>Build a managed model for <paramref name="img"/> if it is a .NET assembly; false for native/non-PE.</summary>
     public static bool TryLoad(IBinaryImage img, out ManagedAssembly? asm)
     {
         asm = null;
-        if (ManagedPeInfo.TryRead(img) is not { } net) return false;
-        PEFile? pe = null;
+        if (img is not PeImage image || ManagedPeInfo.TryRead(image) is null) return false;
+        PEReader? pe = null;
         try
         {
-            // Load from a copy of the on-disk bytes (not by locking the path), then let the whole image prefetch
-            // so the decompiler doesn't hold the file open.
-            byte[] bytes = File.ReadAllBytes(img.FilePath);
-            pe = new PEFile(img.FilePath, new MemoryStream(bytes, writable: false), PEStreamOptions.PrefetchEntireImage);
-
-            string tfm = "";
-            try { tfm = pe.DetectTargetFrameworkId() ?? ""; } catch { /* best-effort */ }
-
-            // Resolve references from the target's own directory (and any sibling DLLs the user extracts); missing
-            // reference assemblies degrade to stubs rather than throwing.
-            var resolver = new UniversalAssemblyResolver(img.FilePath, throwOnError: false, tfm);
-            var settings = new DecompilerSettings { ThrowOnAssemblyResolveErrors = false };
-            var decompiler = new CSharpDecompiler(pe, resolver, settings);
-
-            var meta = BuildMetadata(pe, net, tfm);
-            var resources = ManagedResourceExtractor.Enumerate(pe);
-            asm = new ManagedAssembly(pe, decompiler, settings, meta, resources);
+            var snapshot = ImmutableCollectionsMarshal.AsImmutableArray(image.ReadFileSnapshot());
+            pe = new PEReader(snapshot);
+            if (pe.PEHeaders.CorHeader is not { } header || !pe.HasMetadata) return false;
+            var metadata = new ManagedMetadata(pe.GetMetadataReader(), il: false);
+            var assembly = BuildMetadata(metadata, header.Flags.HasFlag(CorFlags.ILOnly), image.FilePath);
+            asm = new ManagedAssembly(pe, metadata, assembly, ManagedResourceExtractor.Enumerate(pe, snapshot));
             pe = null;
             return true;
         }
-        catch { asm = null; return false; }
+        catch (Exception ex) when (ManagedIl.IsBadMetadata(ex) || ex is IOException or UnauthorizedAccessException) { return false; }
         finally { pe?.Dispose(); }
     }
 
@@ -81,223 +55,198 @@ public sealed class ManagedAssembly : IDisposable
         get { lock (_gate) return _root ??= BuildTree(); }
     }
 
-    /// <summary>A readable label for a method metadata token (for the managed call stack), or its hex token
-    /// if not found in the tree.</summary>
-    public string MethodName(int token)
-    {
-        static string? Find(ManagedTypeNode n, int tok)
-        {
-            if (n.Token == tok && n.Kind == ManagedNodeKind.Method) return n.Display;
-            foreach (var c in n.Children) { var r = Find(c, tok); if (r is not null) return r; }
-            return null;
-        }
-        return Find(Root, token) ?? $"0x{token:X8}";
-    }
+    public string MethodName(int token) => FindNode(token)?.Display ?? $"0x{token:X8}";
 
-    /// <summary>The tree node for a method metadata token (to navigate to a stopped/selected frame), or null
-    /// (e.g. a compiler-generated method not shown in the tree).</summary>
     public ManagedTypeNode? FindNode(int token)
     {
-        static ManagedTypeNode? Find(ManagedTypeNode n, int tok)
+        lock (_gate)
         {
-            if (n.Token == tok && n.Kind == ManagedNodeKind.Method) return n;
-            foreach (var c in n.Children) { var r = Find(c, tok); if (r is not null) return r; }
-            return null;
+            _ = Root;
+            return _methods.GetValueOrDefault(token);
         }
-        return Find(Root, token);
     }
 
-    // ---- decompilation ----
+    public IReadOnlyList<DecompLine> DecompileCSharp(ManagedTypeNode node) => DecompileCSharpForDebug(node).Lines;
 
-    /// <summary>Decompiled C# for a tree node (whole type or single member); assembly/namespace nodes get a header.</summary>
-    public IReadOnlyList<DecompLine> DecompileCSharp(ManagedTypeNode node)
-        => CodeTokenizer.Tokenize(CSharpText(node), il: false);
-
-    /// <summary>Decompiled C# for a node PLUS a line ↔ IL mapping (via ICSharpCode sequence points), so the
-    /// debug UI can turn a clicked line into a (methodToken, ilOffset) breakpoint and highlight the line for a
-    /// stop. The text is produced by a position-setting token writer so sequence-point lines match the rendered
-    /// lines 1:1 (see <see cref="CodeTokenizer"/>, which emits one <see cref="DecompLine"/> per text line).</summary>
     public (IReadOnlyList<DecompLine> Lines, ManagedLineMap Map) DecompileCSharpForDebug(ManagedTypeNode node)
     {
+        var output = RenderCSharp(node);
+        return (CodeTokenizer.Tokenize(output.ToString(), il: false), new ManagedLineMap(output.Points));
+    }
+
+    public string CSharpText(ManagedTypeNode node) => RenderCSharp(node).ToString();
+
+    public string WholeModuleCSharp() => RenderCSharp(node: null).ToString();
+
+    private ManagedText RenderCSharp(ManagedTypeNode? node)
+    {
         lock (_gate)
         {
+            var output = new ManagedText();
+            var writer = new ManagedCSharpWriter(_pe, _csharp, _il, output);
             try
             {
-                SyntaxTree? tree = node.Kind switch
+                if (node is null) writer.Module(Metadata, Root);
+                else if (node.Kind == ManagedNodeKind.Assembly) writer.Assembly(Metadata);
+                else if (node.Kind == ManagedNodeKind.Namespace) output.Line($"// namespace {node.Display}\n// Select a type or member to decompile.");
+                else
                 {
-                    ManagedNodeKind.Namespace => null,
-                    ManagedNodeKind.Assembly => _decompiler.DecompileModuleAndAssemblyAttributes(),
-                    _ => _decompiler.Decompile(new[] { MetadataTokens.EntityHandle(node.Token) }),
-                };
-                if (tree is null)
-                    return (Hint($"// namespace {node.Display}\n// Select a type or member to decompile."), ManagedLineMap.Empty);
-
-                // Write the tree through a writer that records each node's text position, THEN read sequence
-                // points — CreateSequencePoints reads those positions, so it must run after the write.
-                var sw = new StringWriter();
-                var tw = TokenWriter.CreateWriterThatSetsLocationsInAST(sw, "\t");
-                tree.AcceptVisitor(new CSharpOutputVisitor(tw, _settings.CSharpFormattingOptions));
-                string text = sw.ToString();
-                var lines = CodeTokenizer.Tokenize(text, il: false);
-
-                var points = new List<ManagedSeqPoint>();
-                foreach (var (func, sps) in _decompiler.CreateSequencePoints(tree))
-                {
-                    if (func.Method is null) continue;
-                    int mtok;
-                    try { mtok = MetadataTokens.GetToken(func.Method.MetadataToken); } catch { continue; }
-                    foreach (var p in sps)
+                    var handle = MetadataTokens.EntityHandle(node.Token);
+                    switch (handle.Kind)
                     {
-                        if (p.IsHidden || p.StartLine < 1) continue;   // skip compiler-generated / unmapped points
-                        points.Add(new ManagedSeqPoint(mtok, p.Offset, p.EndOffset, p.StartLine, p.EndLine));
+                        case HandleKind.TypeDefinition: writer.Type((TypeDefinitionHandle)handle); break;
+                        case HandleKind.MethodDefinition: writer.Method((MethodDefinitionHandle)handle); break;
+                        case HandleKind.FieldDefinition: writer.Field((FieldDefinitionHandle)handle); break;
+                        case HandleKind.PropertyDefinition: writer.Property((PropertyDefinitionHandle)handle, OwnerOf(node.Token)); break;
+                        case HandleKind.EventDefinition: writer.Event((EventDefinitionHandle)handle, OwnerOf(node.Token)); break;
+                        default: output.Line("// No C# representation for this node."); break;
                     }
                 }
-                return (lines, new ManagedLineMap(points));
             }
-            catch (Exception ex)
-            {
-                return (Hint($"// C# decompilation failed: {ex.Message}"), ManagedLineMap.Empty);
-            }
+            catch (Exception ex) when (ManagedIl.IsBadMetadata(ex)) { output.Line("// Could not read the remaining managed metadata. " + ex.Message); }
+            return output;
         }
     }
 
-    /// <summary>Raw decompiled C# text for a node (for saving to a .cs file).</summary>
-    public string CSharpText(ManagedTypeNode node)
-    {
-        lock (_gate)
-        {
-            try
-            {
-                return node.Kind switch
-                {
-                    ManagedNodeKind.Assembly => _decompiler.DecompileModuleAndAssemblyAttributesToString(),
-                    ManagedNodeKind.Namespace => $"// namespace {node.Display}\n// Select a type or member to decompile.",
-                    _ => _decompiler.DecompileAsString(new[] { MetadataTokens.EntityHandle(node.Token) }),
-                };
-            }
-            catch (Exception ex) { return $"// C# decompilation failed: {ex.Message}"; }
-        }
-    }
-
-    /// <summary>Raw decompiled C# for the whole assembly as one source string (for "Save C#…").</summary>
-    public string WholeModuleCSharp()
-    {
-        lock (_gate)
-        {
-            try { return _decompiler.DecompileWholeModuleAsString(); }
-            catch (Exception ex) { return $"// Whole-module decompilation failed: {ex.Message}"; }
-        }
-    }
-
-    /// <summary>ILAsm for a tree node.</summary>
     public IReadOnlyList<DecompLine> DecompileIl(ManagedTypeNode node)
     {
         lock (_gate)
         {
+            var output = new ManagedText();
+            var writer = new ManagedIlWriter(_pe, _il, output);
             try
             {
-                var output = new PlainTextOutput();
-                var rd = new ReflectionDisassembler(output, default);
-                switch (node.Kind)
+                if (node.Kind == ManagedNodeKind.Assembly) writer.Assembly(Metadata);
+                else if (node.Kind == ManagedNodeKind.Namespace) output.Line($"// namespace {node.Display}");
+                else
                 {
-                    case ManagedNodeKind.Assembly:
-                        rd.WriteAssemblyHeader(_pe);
-                        break;
-                    case ManagedNodeKind.Namespace:
-                        return Hint($"// namespace {node.Display}");
-                    default:
-                        var h = MetadataTokens.EntityHandle(node.Token);
-                        switch (h.Kind)
-                        {
-                            case HandleKind.TypeDefinition: rd.DisassembleType(_pe, (TypeDefinitionHandle)h); break;
-                            case HandleKind.MethodDefinition: rd.DisassembleMethod(_pe, (MethodDefinitionHandle)h); break;
-                            case HandleKind.FieldDefinition: rd.DisassembleField(_pe, (FieldDefinitionHandle)h); break;
-                            case HandleKind.PropertyDefinition: rd.DisassembleProperty(_pe, (PropertyDefinitionHandle)h); break;
-                            case HandleKind.EventDefinition: rd.DisassembleEvent(_pe, (EventDefinitionHandle)h); break;
-                            default: return Hint("// No IL for this node.");
-                        }
-                        break;
+                    var handle = MetadataTokens.EntityHandle(node.Token);
+                    switch (handle.Kind)
+                    {
+                        case HandleKind.TypeDefinition: writer.Type((TypeDefinitionHandle)handle); break;
+                        case HandleKind.MethodDefinition: writer.Method((MethodDefinitionHandle)handle); break;
+                        case HandleKind.FieldDefinition: writer.Field((FieldDefinitionHandle)handle); break;
+                        case HandleKind.PropertyDefinition: writer.Property((PropertyDefinitionHandle)handle, OwnerOf(node.Token)); break;
+                        case HandleKind.EventDefinition: writer.Event((EventDefinitionHandle)handle, OwnerOf(node.Token)); break;
+                        default: output.Line("// No IL representation for this node."); break;
+                    }
                 }
-                return CodeTokenizer.Tokenize(output.ToString(), il: true);
             }
-            catch (Exception ex) { return Hint($"// IL disassembly failed: {ex.Message}"); }
+            catch (Exception ex) when (ManagedIl.IsBadMetadata(ex)) { output.Line("// Could not read the remaining managed metadata. " + ex.Message); }
+            return CodeTokenizer.Tokenize(output.ToString(), il: true);
         }
     }
 
-    private static IReadOnlyList<DecompLine> Hint(string text) =>
-        [new DecompLine(0, [new AsmToken(text, AsmTokenKind.Comment)], 0, true)];
-
-    // ---- tree ----
+    private TypeDefinitionHandle OwnerOf(int token)
+    {
+        _ = Root;
+        return _memberOwners.GetValueOrDefault(token);
+    }
 
     private ManagedTypeNode BuildTree()
     {
-        var module = _decompiler.TypeSystem.MainModule;
+        var md = _csharp.Reader;
         var byNamespace = new SortedDictionary<string, List<ManagedTypeNode>>(StringComparer.Ordinal);
-        foreach (var td in module.TopLevelTypeDefinitions)
+        foreach (var handle in md.TypeDefinitions)
         {
-            string ns = string.IsNullOrEmpty(td.Namespace) ? "<global>" : td.Namespace;
+            var td = md.GetTypeDefinition(handle);
+            if (!td.GetDeclaringType().IsNil) continue;
+            if (md.StringComparer.Equals(td.Name, "<Module>") && td.GetMethods().Count == 0 && td.GetFields().Count == 0) continue;
+            string ns = td.Namespace.IsNil ? "<global>" : md.GetString(td.Namespace);
+            if (ns.Length == 0) ns = "<global>";
             if (!byNamespace.TryGetValue(ns, out var list)) byNamespace[ns] = list = [];
-            list.Add(BuildTypeNode(td));
+            list.Add(TypeNode(handle, 0));
         }
-
-        var nsNodes = new List<ManagedTypeNode>();
-        foreach (var (ns, types) in byNamespace)
+        var namespaces = new List<ManagedTypeNode>();
+        foreach (var (name, types) in byNamespace)
         {
             types.Sort((a, b) => string.CompareOrdinal(a.Display, b.Display));
-            nsNodes.Add(new ManagedTypeNode(ns, ManagedNodeKind.Namespace, 0, types));
+            namespaces.Add(new ManagedTypeNode(name, ManagedNodeKind.Namespace, 0, types));
         }
-        return new ManagedTypeNode(Metadata.Name, ManagedNodeKind.Assembly, 0, nsNodes);
+        return new ManagedTypeNode(Metadata.Name, ManagedNodeKind.Assembly, 0, namespaces);
     }
 
-    private ManagedTypeNode BuildTypeNode(ITypeDefinition td)
+    private ManagedTypeNode TypeNode(TypeDefinitionHandle handle, int depth)
     {
+        var md = _csharp.Reader;
+        var type = md.GetTypeDefinition(handle);
         var children = new List<ManagedTypeNode>();
-        foreach (var nt in td.NestedTypes) children.Add(BuildTypeNode(nt) with { Kind = ManagedNodeKind.NestedType });
-        // Skip compiler-generated property/event accessor methods — the property/event nodes represent them.
-        foreach (var m in td.Methods)
-            if (m.SymbolKind != SymbolKind.Accessor)
-                children.Add(Leaf(m, ManagedNodeKind.Method, m.Name + "()"));
-        foreach (var p in td.Properties) children.Add(Leaf(p, ManagedNodeKind.Property, p.Name));
-        foreach (var e in td.Events) children.Add(Leaf(e, ManagedNodeKind.Event, e.Name));
-        foreach (var f in td.Fields) children.Add(Leaf(f, ManagedNodeKind.Field, f.Name));
-
-        int token = MetadataTokens.GetToken(td.MetadataToken);
-        return new ManagedTypeNode(td.Name, ManagedNodeKind.Type, token, children);
+        var propertyNodes = new List<ManagedTypeNode>();
+        var eventNodes = new List<ManagedTypeNode>();
+        var accessors = new HashSet<MethodDefinitionHandle>();
+        foreach (var propertyHandle in type.GetProperties())
+        {
+            var property = md.GetPropertyDefinition(propertyHandle);
+            var methods = property.GetAccessors();
+            accessors.Add(methods.Getter);
+            accessors.Add(methods.Setter);
+            accessors.UnionWith(methods.Others);
+            int token = MetadataTokens.GetToken(propertyHandle);
+            propertyNodes.Add(new(md.GetString(property.Name), ManagedNodeKind.Property, token, []));
+            _memberOwners[token] = handle;
+        }
+        foreach (var eventHandle in type.GetEvents())
+        {
+            var @event = md.GetEventDefinition(eventHandle);
+            var methods = @event.GetAccessors();
+            accessors.Add(methods.Adder);
+            accessors.Add(methods.Remover);
+            accessors.Add(methods.Raiser);
+            accessors.UnionWith(methods.Others);
+            int token = MetadataTokens.GetToken(eventHandle);
+            eventNodes.Add(new(md.GetString(@event.Name), ManagedNodeKind.Event, token, []));
+            _memberOwners[token] = handle;
+        }
+        if (depth < 64)
+            foreach (var nested in type.GetNestedTypes()) children.Add(TypeNode(nested, depth + 1));
+        foreach (var methodHandle in type.GetMethods())
+        {
+            var method = md.GetMethodDefinition(methodHandle);
+            int token = MetadataTokens.GetToken(methodHandle);
+            var node = new ManagedTypeNode(md.GetString(method.Name) + "()", ManagedNodeKind.Method, token, []);
+            _methods[token] = node;
+            if (!accessors.Contains(methodHandle)) children.Add(node);
+        }
+        children.AddRange(propertyNodes);
+        children.AddRange(eventNodes);
+        foreach (var field in type.GetFields())
+            children.Add(new(md.GetString(md.GetFieldDefinition(field).Name), ManagedNodeKind.Field, MetadataTokens.GetToken(field), []));
+        return new(ManagedMetadata.TypeDisplay(md.GetString(type.Name)), depth == 0 ? ManagedNodeKind.Type : ManagedNodeKind.NestedType,
+            MetadataTokens.GetToken(handle), children);
     }
 
-    private static ManagedTypeNode Leaf(IEntity e, ManagedNodeKind kind, string display) =>
-        new(display, kind, MetadataTokens.GetToken(e.MetadataToken), []);
-
-    // ---- metadata ----
-
-    private static AssemblyMetadata BuildMetadata(PEFile pe, ManagedPeInfo net, string tfm)
+    private static AssemblyMetadata BuildMetadata(ManagedMetadata metadata, bool ilOnly, string path)
     {
-        var md = pe.Metadata;
-        string name = pe.Name;
-        string? version = net.RuntimeVersion;
-        var refs = new List<string>();
-        try
+        var md = metadata.Reader;
+        string name = Path.GetFileNameWithoutExtension(path);
+        string? version = md.MetadataVersion;
+        string? framework = md.MetadataVersion;
+        if (md.IsAssembly)
         {
-            if (md.IsAssembly)
+            var assembly = md.GetAssemblyDefinition();
+            name = md.GetString(assembly.Name);
+            version = assembly.Version.ToString();
+            foreach (var handle in assembly.GetCustomAttributes())
             {
-                var ad = md.GetAssemblyDefinition();
-                name = md.GetString(ad.Name);
-                version = ad.Version.ToString();
-            }
-            foreach (var arh in md.AssemblyReferences)
-            {
-                var ar = md.GetAssemblyReference(arh);
-                refs.Add($"{md.GetString(ar.Name)} {ar.Version}");
+                var attribute = md.GetCustomAttribute(handle);
+                try
+                {
+                    if (metadata.Method(attribute.Constructor).Owner != "System.Runtime.Versioning.TargetFrameworkAttribute") continue;
+                    var blob = md.GetBlobReader(attribute.Value);
+                    if (blob.ReadUInt16() == 1) framework = blob.ReadSerializedString() ?? framework;
+                    break;
+                }
+                catch (Exception ex) when (ManagedIl.IsBadMetadata(ex)) { }
             }
         }
-        catch { /* best-effort metadata */ }
-        refs.Sort(StringComparer.OrdinalIgnoreCase);
-        return new AssemblyMetadata(name, version, string.IsNullOrEmpty(tfm) ? net.RuntimeVersion : tfm, net.IsILOnly, refs);
+        var refs = md.AssemblyReferences.Select(handle => md.GetAssemblyReference(handle))
+            .Select(reference => $"{md.GetString(reference.Name)} {reference.Version}").Order(StringComparer.OrdinalIgnoreCase).ToArray();
+        return new(name, version, framework, ilOnly, refs);
     }
 
     public void Dispose()
     {
-        lock (_gate) (_pe as IDisposable)?.Dispose();
+        lock (_gate) _pe.Dispose();
     }
 }
 

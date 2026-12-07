@@ -280,24 +280,24 @@ public sealed class DecompilerView : Grid
 
         var fn = function;
         var decoder = LiveDecoder;
-        PendingBuild = Task.Run(() => Decompiler.Decompile(fn, result, decoder)).ContinueWith(t =>
+        PendingBuild = BuildAsync();
+
+        async Task BuildAsync()
         {
-            var dc = t.IsCompletedSuccessfully ? t.Result : null;
-            string? failure = t.Exception?.GetBaseException().Message;
-            Dispatcher.Invoke(() =>
+            DecompiledFunction dc;
+            try { dc = await Task.Run(() => Decompiler.Decompile(fn, result, decoder)); }
+            catch (Exception ex)
             {
-                if (seq != _buildSeq || _shownFn != fn.Va || !ReferenceEquals(_result, result)) return;
-                if (dc is null)
-                {
-                    ShowFailure(failure ?? "Decompiler failed.");
-                    return;
-                }
-                if (_cache.Count >= MaxCachedFunctions && !_cache.ContainsKey(fn.Va))
-                    _cache.Remove(_cache.Keys.First());
-                _cache[fn.Va] = dc;
-                Show(dc);
-            });
-        });
+                if (seq == _buildSeq && _shownFn == fn.Va && ReferenceEquals(_result, result))
+                    ShowFailure(ex.Message);
+                return;
+            }
+            if (seq != _buildSeq || _shownFn != fn.Va || !ReferenceEquals(_result, result)) return;
+            if (_cache.Count >= MaxCachedFunctions && !_cache.ContainsKey(fn.Va))
+                _cache.Remove(_cache.Keys.First());
+            _cache[fn.Va] = dc;
+            Show(dc);
+        }
     }
 
     internal Task PendingBuild { get; private set; } = Task.CompletedTask;

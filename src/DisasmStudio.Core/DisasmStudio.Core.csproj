@@ -7,8 +7,11 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Iced" Version="1.21.0" />
-    <PackageReference Include="Gee.External.Capstone" Version="2.3.0" />
+    <EmbeddedResource Include="Disasm\X86Encodings.tsv" LogicalName="DisasmStudio.Core.X86Encodings.tsv" />
+    <None Update="Disasm\X86Encodings.LICENSE.txt" Link="X86Encodings.LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <EmbeddedResource Include="Disasm\ArmEncodings.tsv" LogicalName="DisasmStudio.Core.ArmEncodings.tsv" />
+    <None Update="Disasm\ArmEncodings.LICENSE.txt" Link="ArmEncodings.LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="Analysis\GhidraDisassembly.LICENSE.txt" Link="GhidraDisassembly.LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

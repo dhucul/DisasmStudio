@@ -2,7 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using DisasmStudio.Core.Disasm;
 using DisasmStudio.Core.Unpacking;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Debug.Unpacking;
 
@@ -666,7 +666,7 @@ internal sealed class VmTraceRecovery
         bool tinyReturnStub =
             IsZeroingInstruction(_events[targetIdx].Ins, out _)
             && targetIdx + 2 < _events.Count
-            && _events[targetIdx + 1].Ins.Mnemonic == Mnemonic.Nop
+            && _events[targetIdx + 1].Ins.IsNop
             && _events[targetIdx + 2].Ins.FlowControl == FlowControl.Return;
         if (tinyReturnStub) return true;
 

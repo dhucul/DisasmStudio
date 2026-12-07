@@ -33,9 +33,11 @@ internal static class ManagedSmoke
             if (!File.Exists(path)) { Line($"file not found: {path}"); Flush(log); return 2; }
 
             var img = BinaryLoader.Load(path);
+            using var ownedImage = img as IDisposable;
             Check("ManagedPeInfo detects managed", ManagedPeInfo.TryRead(img) is not null);
 
             bool loaded = ManagedAssembly.TryLoad(img, out var asm);
+            using var ownedAssembly = asm;
             Check("ManagedAssembly.TryLoad", loaded && asm is not null);
             if (asm is null) { Line($"\nManagedSmoke: {pass} passed, {fail + 1} failed."); Flush(log); return 1; }
 
@@ -71,7 +73,6 @@ internal static class ManagedSmoke
             catch (Exception ex) { viewerThrew = true; Line("  SourceViewerWindow threw: " + ex.GetType().Name + ": " + ex.Message); }
             Check("SourceViewerWindow opens the saved .cs", !viewerThrew);
 
-            asm.Dispose();
 
             // Unpacker-dialog layout: the right-aligned button row must not clip the leftmost "Unpack" button.
             // Show the dialog off-screen, lay it out, and confirm the button sits fully within the window.

@@ -1,4 +1,4 @@
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Debug;
 

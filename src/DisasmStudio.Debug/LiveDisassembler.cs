@@ -1,5 +1,5 @@
 using DisasmStudio.Core.Disasm;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Debug;
 
@@ -11,7 +11,7 @@ public sealed class LiveDisassembler(DebuggerEngine eng) : IInstructionDecoder
 
     public bool TryDecodeAt(ulong va, out Instruction instr)
     {
-        var bytes = eng.ReadMemory(va, 16);
+        var bytes = eng.ReadMemory(va, Decoder.MaxInstructionLength);
         if (bytes.Length == 0) { instr = default; return false; }
         var dec = Decoder.Create(_bitness, new ByteArrayCodeReader(bytes));
         dec.IP = va;

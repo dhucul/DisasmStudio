@@ -1,4 +1,4 @@
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.Formats;
 
@@ -133,7 +133,7 @@ public static class FirmwareScanner
         byte[] window = f.ReadBytes(rvOff, 16);
         if (window.Length < 2) return false;
 
-        var dec = Decoder.Create(16, new ByteArrayCodeReader(window), DecoderOptions.None);
+        var dec = Decoder.Create(16, new ByteArrayCodeReader(window));
         dec.IP = 0xFFF0;   // the real-mode offset of the reset vector, so near targets wrap correctly
         for (int i = 0; i < 4; i++)
         {
@@ -155,7 +155,7 @@ public static class FirmwareScanner
                 return false;   // an indirect reset jump can't be resolved statically
             }
             // Tolerate the odd padding/setup instruction ahead of the jump; anything else means "not a jump table".
-            if (ins.Mnemonic is not (Mnemonic.Nop or Mnemonic.Cli or Mnemonic.Cld or Mnemonic.Sti)) return false;
+            if (!ins.IsNop && ins.Mnemonic is not (Mnemonic.Cli or Mnemonic.Cld or Mnemonic.Sti)) return false;
         }
         return false;
     }
@@ -176,7 +176,7 @@ public static class FirmwareScanner
         byte[] window = f.ReadBytes(3, 16);
         bool hasJump = false;
         ulong initTarget = 0;
-        var dec = Decoder.Create(16, new ByteArrayCodeReader(window), DecoderOptions.None);
+        var dec = Decoder.Create(16, new ByteArrayCodeReader(window));
         dec.IP = 3;
         dec.Decode(out var ins);
         if (!ins.IsInvalid && ins.FlowControl == FlowControl.UnconditionalBranch)

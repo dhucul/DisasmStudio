@@ -1,4 +1,4 @@
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.Disasm;
 
@@ -13,6 +13,26 @@ public static class JccEval
 {
     // EFLAGS bit positions (match DebugPanel.Flags).
     private const int CF = 0, PF = 2, ZF = 6, SF = 7, OF = 11;
+    private static readonly uint[] TakenStates = BuildConditionMasks();
+
+    // Each bit describes one combination of the five status flags read by Jcc.
+    internal static uint TakenMask(ConditionCode condition) =>
+        condition is >= ConditionCode.o and <= ConditionCode.g ? TakenStates[(int)condition] : 0;
+
+    private static uint[] BuildConditionMasks()
+    {
+        var masks = new uint[(int)ConditionCode.g + 1];
+        for (var cc = ConditionCode.o; cc <= ConditionCode.g; cc++)
+        {
+            for (int i = 0; i < 32; i++)
+            {
+                ulong flags = (uint)((i & 1) | ((i & 2) << 1) | ((i & 4) << 4)
+                    | ((i & 8) << 4) | ((i & 16) << 7));
+                if (Evaluate(cc, flags) == true) masks[(int)cc] |= 1u << i;
+            }
+        }
+        return masks;
+    }
 
     private static bool Bit(ulong f, int b) => ((f >> b) & 1) != 0;
     private static ulong Set(ulong f, int b, bool on) => on ? f | (1UL << b) : f & ~(1UL << b);

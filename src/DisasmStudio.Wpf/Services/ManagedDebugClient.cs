@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Threading.Channels;
+using System.Reflection.PortableExecutable;
 using DisasmStudio.ManagedDebug;
 
 namespace DisasmStudio.Wpf.Services;
@@ -12,12 +14,29 @@ internal static class ManagedDebugHostLocator
 {
     private const string HostExe = "DisasmStudio.ManagedDbgHost.exe";
 
-    public static string? Find(int bitness)
+    public static string? Find(int bitness, string? baseDir = null)
     {
+        if (bitness is not (32 or 64)) return null;
         string rid = bitness == 32 ? "win-x86" : "win-x64";
-        string baseDir = AppContext.BaseDirectory;
-        foreach (var c in Candidates(baseDir, rid))
-            if (File.Exists(c)) return c;
+        var machine = bitness == 32 ? Machine.I386 : Machine.Amd64;
+        foreach (var candidate in Candidates(baseDir ?? AppContext.BaseDirectory, rid))
+        {
+            if (!File.Exists(candidate)) continue;
+            // An apphost plus a deps file is a multi-file build. A stale bare launcher cannot run it.
+            if (File.Exists(Path.ChangeExtension(candidate, ".deps.json")) &&
+                !File.Exists(Path.ChangeExtension(candidate, ".dll"))) continue;
+            try
+            {
+                using var stream = File.OpenRead(candidate);
+                using var pe = new PEReader(stream);
+                if (pe.PEHeaders.CoffHeader.Machine == machine && pe.PEHeaders.PEHeader is not null)
+                    return candidate;
+            }
+            catch (Exception ex) when (ex is BadImageFormatException or IOException or UnauthorizedAccessException)
+            {
+                // A stale build output must not mask a usable host later in the search.
+            }
+        }
         return null;
     }
 
@@ -44,11 +63,10 @@ internal sealed class ManagedDebugClient : IDisposable
     private readonly bool _showConsole;   // give the host (and thus the debuggee) a console — only for console targets
     private NamedPipeServerStream? _pipe;
     private Process? _host;
-    private StreamReader? _reader;
-    private StreamWriter? _writer;
     private CancellationTokenSource? _connectCts;
     private readonly object _writeLock = new();
-    private readonly Queue<string> _sendQueue = new();   // buffers commands issued before the pipe connects
+    private readonly Channel<string> _commands = Channel.CreateUnbounded<string>(new() { SingleReader = true });
+    private bool _connected;
     private volatile bool _disposed;
     private volatile bool _sawExit;                       // a real "exited" event arrived (suppress the synthetic one)
     private volatile bool _detached;
@@ -63,88 +81,104 @@ internal sealed class ManagedDebugClient : IDisposable
 
     public void Start()
     {
-        string pipeName = "disasmstudio-mdbg-" + Guid.NewGuid().ToString("N");
-        _pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-        _connectCts = new CancellationTokenSource();
-
-        // The debuggee inherits the host's console (dbgshim's CreateProcessForLaunch can't request its own), so
-        // give the host a console ONLY for a console target — otherwise a GUI target gets a stray blank window.
-        var psi = new ProcessStartInfo(_hostPath) { UseShellExecute = false, CreateNoWindow = !_showConsole };
-        psi.ArgumentList.Add("--pipe");
-        psi.ArgumentList.Add(pipeName);
-        _host = Process.Start(psi) ?? throw new InvalidOperationException("failed to start the managed-debug host");
-
-        _ = ConnectAndReadAsync();
+        lock (_writeLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_host is not null) throw new InvalidOperationException("The managed-debug host has already started.");
+            string pipeName = "disasmstudio-mdbg-" + Guid.NewGuid().ToString("N");
+            var psi = new ProcessStartInfo(_hostPath) { UseShellExecute = false, CreateNoWindow = !_showConsole };
+            psi.ArgumentList.Add("--pipe");
+            psi.ArgumentList.Add(pipeName);
+            var pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            try { _host = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start the managed-debug host."); }
+            catch { pipe.Dispose(); throw; }
+            _pipe = pipe;
+            _connectCts = new CancellationTokenSource();
+            _ = ConnectAndReadAsync(pipe, _host, _connectCts.Token);
+        }
     }
 
-    private async Task ConnectAndReadAsync()
+    private async Task ConnectAndReadAsync(NamedPipeServerStream pipe, Process host, CancellationToken lifetime)
     {
-        var pipe = _pipe ?? throw new InvalidOperationException("managed-debug pipe was not created");
-        var host = _host ?? throw new InvalidOperationException("managed-debug host was not started");
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_connectCts!.Token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        // Even an immediately connected host must never execute event handlers on the Start caller's thread.
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         try
         {
-            var connect = pipe.WaitForConnectionAsync(timeout.Token);
-            var exited = host.WaitForExitAsync(timeout.Token);
-            var winner = await Task.WhenAny(connect, exited).ConfigureAwait(false);
-            if (winner == exited && host.HasExited && !pipe.IsConnected)
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime))
             {
-                int code = host.ExitCode;
-                timeout.Cancel();
-                try { await connect.ConfigureAwait(false); } catch (OperationCanceledException) { }
-                ReportStartupFailure($"managed-debug host exited before connecting (code {code})");
-                return;
+                deadline.CancelAfter(TimeSpan.FromSeconds(15));
+                var connect = pipe.WaitForConnectionAsync(deadline.Token);
+                var exited = host.WaitForExitAsync(deadline.Token);
+                try
+                {
+                    if (await Task.WhenAny(connect, exited).ConfigureAwait(false) == exited && !pipe.IsConnected)
+                    {
+                        await exited.ConfigureAwait(false);
+                        throw new IOException($"Managed-debug host exited before connecting (code {host.ExitCode}).");
+                    }
+                    await connect.ConfigureAwait(false);
+                }
+                finally
+                {
+                    deadline.Cancel();
+                    try { await Task.WhenAll(connect, exited).ConfigureAwait(false); } catch (OperationCanceledException) { }
+                }
             }
-            await connect.ConfigureAwait(false);
-
-            var reader = new StreamReader(pipe);
-            var writer = new StreamWriter(pipe) { AutoFlush = true };
             lock (_writeLock)
             {
-                _reader = reader;
-                _writer = writer;
-                // Flush anything queued before the host connected (crucially, the launch command + initial breakpoints).
-                while (_sendQueue.Count > 0)
-                    try { _writer.WriteLine(_sendQueue.Dequeue()); } catch { }
+                if (_disposed) return;
+                _connected = true;
             }
-            ReadLoop();
+            using var io = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+            using var reader = new StreamReader(pipe, leaveOpen: true);
+            using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };
+            var receive = ReadEventsAsync(reader, io.Token);
+            var send = WriteCommandsAsync(writer, io.Token);
+            try
+            {
+                var first = await Task.WhenAny(receive, send).ConfigureAwait(false);
+                await first.ConfigureAwait(false);
+            }
+            finally
+            {
+                io.Cancel();
+                try { await Task.WhenAll(receive, send).ConfigureAwait(false); } catch (OperationCanceledException) { }
+            }
         }
         catch (OperationCanceledException)
         {
-            if (!_disposed) ReportStartupFailure("managed-debug host did not connect within 15 seconds");
+            if (!_disposed && !_sawExit) Raise(new MdbgEvent { Ev = Mdbg.Error, Message = "Managed-debug host connection timed out." });
         }
         catch (Exception ex)
         {
-            if (!_disposed) ReportStartupFailure("host connect failed: " + ex.Message);
+            if (!_disposed && !_sawExit) Raise(new MdbgEvent { Ev = Mdbg.Error, Message = ex.Message });
         }
-    }
-
-    private void ReportStartupFailure(string message)
-    {
-        if (_disposed || _sawExit) return;
-        Raise(new MdbgEvent { Ev = Mdbg.Error, Message = message });
-        _sawExit = true;
-        Raise(new MdbgEvent { Ev = Mdbg.Exited, Code = -1 });
-    }
-
-    private void ReadLoop()
-    {
-        try
+        finally
         {
-            string? line;
-            while (!_disposed && (line = _reader!.ReadLine()) is not null)
-            {
-                MdbgEvent? ev;
-                try { ev = MdbgJson.FromLine<MdbgEvent>(line); } catch { continue; }
-                if (ev is null) continue;
-                if (ev.Ev == Mdbg.Exited) _sawExit = true;
-                Raise(ev);
-            }
+            lock (_writeLock) { _connected = false; _commands.Writer.TryComplete(); }
+            if (!_disposed && !_sawExit) Raise(new MdbgEvent { Ev = Mdbg.Exited, Code = -1 });
         }
-        catch { /* pipe closed */ }
-        if (!_disposed && !_sawExit) Raise(new MdbgEvent { Ev = Mdbg.Exited, Code = -1 });   // host/pipe died before a real exit
+    }
+
+    private async Task WriteCommandsAsync(StreamWriter writer, CancellationToken token)
+    {
+        await foreach (var line in _commands.Reader.ReadAllAsync(token).ConfigureAwait(false))
+            await writer.WriteLineAsync(line.AsMemory(), token).ConfigureAwait(false);
+    }
+
+    private async Task ReadEventsAsync(StreamReader reader, CancellationToken token)
+    {
+        while (await reader.ReadLineAsync(token).ConfigureAwait(false) is { } line)
+        {
+            if (_disposed || _sawExit) continue;
+            MdbgEvent? ev;
+            try { ev = MdbgJson.FromLine<MdbgEvent>(line); }
+            catch (System.Text.Json.JsonException) { continue; }
+            if (ev is null) continue;
+            if (ev.Ev == Mdbg.Exited) _sawExit = true;
+            Raise(ev);
+        }
     }
 
     private void Raise(MdbgEvent ev)
@@ -163,8 +197,7 @@ internal sealed class ManagedDebugClient : IDisposable
         string line = MdbgJson.ToLine(cmd);
         lock (_writeLock)
         {
-            if (_writer is not null) { try { _writer.WriteLine(line); } catch { } }
-            else if (!_disposed) _sendQueue.Enqueue(line);   // not connected yet — buffer; flushed on connect
+            if (!_disposed && !_sawExit) _commands.Writer.TryWrite(line);
         }
     }
 
@@ -182,11 +215,18 @@ internal sealed class ManagedDebugClient : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        try { Send(new MdbgCommand { Cmd = Mdbg.Quit }); } catch { }
-        try { _connectCts?.Cancel(); } catch { }
-        try { _pipe?.Dispose(); } catch { }
+        lock (_writeLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_connected) _commands.Writer.TryWrite(MdbgJson.ToLine(new MdbgCommand { Cmd = Mdbg.Quit }));
+            else
+            {
+                _connectCts?.Cancel();
+                _pipe?.Dispose();
+            }
+            _commands.Writer.TryComplete();
+        }
         Exception? shutdownFailure = null;
         try
         {
@@ -197,7 +237,9 @@ internal sealed class ManagedDebugClient : IDisposable
             }
         }
         catch (Exception ex) { shutdownFailure = ex; }
-        try { _host?.Dispose(); } catch { }
+        _connectCts?.Cancel();
+        _pipe?.Dispose();
+        _host?.Dispose();
         try { _connectCts?.Dispose(); } catch { }
         if (shutdownFailure is not null)
             throw new IOException("The managed-debug host could not be shut down.", shutdownFailure);

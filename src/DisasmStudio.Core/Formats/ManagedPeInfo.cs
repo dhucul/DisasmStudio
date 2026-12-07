@@ -75,7 +75,7 @@ public sealed record ManagedPeInfo(
         int verLen = BitConverter.ToInt32(head, 12);
         if (verLen <= 0 || verLen > 255 || (uint)verLen > mdSize - 16) return null;
         byte[] verBytes = img.ReadBytesAtVa(img.ImageBase + mdRva + 16, verLen);
-        if (verBytes.Length == 0) return null;
+        if (verBytes.Length != verLen) return null;
         int z = Array.IndexOf(verBytes, (byte)0);
         return Encoding.ASCII.GetString(verBytes, 0, z >= 0 ? z : verBytes.Length);
     }

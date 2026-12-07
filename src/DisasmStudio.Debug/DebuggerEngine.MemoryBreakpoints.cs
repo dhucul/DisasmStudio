@@ -227,7 +227,7 @@ public sealed partial class DebuggerEngine
             if (!_memStep.Remove(tid, out step)) return false;
             bool protectedAgain = true;
             foreach (ulong page in step.Pages) protectedAgain &= ApplyPageProtection(page);
-            ResumeThreads(step.SuspendedPeers);
+            if (!ResumeThreads(step.SuspendedPeers)) step = step with { Stop = true };
             if (!protectedAgain)
             {
                 step = step with { Stop = true };
@@ -315,8 +315,15 @@ public sealed partial class DebuggerEngine
         return suspended.ToArray();
     }
 
-    private static void ResumeThreads(IEnumerable<IntPtr> threads)
+    private bool ResumeThreads(IEnumerable<IntPtr> threads)
     {
-        foreach (IntPtr thread in threads) Native.ResumeThread(thread);
+        bool resumed = true;
+        foreach (IntPtr thread in threads)
+        {
+            if (Native.TryResumeThread(thread, out int error)) continue;
+            resumed = false;
+            Output?.Invoke($"Could not resume a suspended peer thread (Win32 error {error}).");
+        }
+        return resumed;
     }
 }

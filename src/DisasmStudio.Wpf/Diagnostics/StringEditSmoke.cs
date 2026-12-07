@@ -343,13 +343,13 @@ internal static class StringEditSmoke
             File.WriteAllBytes(decoder8051Path, [0x02]);   // LJMP without its two-byte address
             using (var truncated8051 = RawImage.Load(decoder8051Path, 0, 16, 0, Architecture.I8051, null))
             {
-                var decoder = new I8051Disassembler(truncated8051, null);
+                using var decoder = new I8051Disassembler(truncated8051, null);
                 Check(!decoder.TryDecode(0, out _), "8051 decoder rejects a truncated multi-byte opcode", ref pass);
             }
             File.WriteAllBytes(decoder8051Path, [0x80, 0xFD]);   // SJMP -3 from PC 0 => 0xFFFF
             using (var wrapping8051 = RawImage.Load(decoder8051Path, 0, 16, 0, Architecture.I8051, null))
             {
-                var decoder = new I8051Disassembler(wrapping8051, null);
+                using var decoder = new I8051Disassembler(wrapping8051, null);
                 Check(decoder.TryDecode(0, out var branch) && branch.DirectTarget == 0xFFFF,
                     "8051 relative branches wrap in 16-bit code space", ref pass);
             }

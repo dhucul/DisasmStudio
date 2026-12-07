@@ -21,9 +21,9 @@ public sealed record VmArchDescriptor
 {
     public required VmFamily Family { get; init; }
     public required int Bitness { get; init; }              // 32 / 64, from the image
-    public required Iced.Intel.Register VipReg { get; init; }   // the VIP (bytecode pointer) register
-    public Iced.Intel.Register VspReg { get; init; }           // virtual-stack pointer (None if undiscovered)
-    public Iced.Intel.Register ContextReg { get; init; }       // virtual register-file base (None if undiscovered)
+    public required DisasmStudio.Core.Disasm.X86.Register VipReg { get; init; }   // the VIP (bytecode pointer) register
+    public DisasmStudio.Core.Disasm.X86.Register VspReg { get; init; }           // virtual-stack pointer (None if undiscovered)
+    public DisasmStudio.Core.Disasm.X86.Register ContextReg { get; init; }       // virtual register-file base (None if undiscovered)
     public bool VipForward { get; init; } = true;          // VIP advances upward
     public VipDecode Decode { get; init; } = VipDecode.None;
     public byte InitialKey { get; init; }

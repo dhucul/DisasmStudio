@@ -1,9 +1,7 @@
 # DisasmStudio
 
 A Binary Ninja–style disassembler and user-mode debugger for Windows — soft, dark, high-DPI WPF.
-Loads PE / ELF / Mach-O / raw binaries, disassembles x86/x64 (via
-[Iced](https://github.com/icedland/iced)), ARM / Thumb / AArch64 (via
-[Capstone](https://www.capstone-engine.org/)), and Intel 8051 firmware, and decompiles managed .NET
+Loads PE / ELF / Mach-O / raw binaries, disassembles x86/x64, ARM / Thumb / AArch64, and Intel 8051 firmware, and decompiles managed .NET
 assemblies to C#. It presents linear, control-flow graph, call-graph, decompiler, and hex views with
 the usual reverse-engineering side panels and fluid navigation. Built to stay crisp on 4K/5K monitors
 and responsive on large files.
@@ -12,7 +10,7 @@ and responsive on large files.
 
 - **Formats:** PE (`.exe`/`.dll`), ELF (32/64-bit, x86/x64 **and ARM/AArch64**, with PLT/GOT dynamic
   imports and a program-header fallback for stripped binaries), **Mach-O** (`.dylib`/executables, thin
-  and fat/universal — x86_64 through the full Iced pipeline, arm64 through Capstone), and raw/flat blobs
+  and fat/universal, including x86_64 and arm64), and raw/flat blobs
   (shellcode, dumps) at a chosen base address — all behind one `IBinaryImage` abstraction.
 - **Objective-C:** a Mach-O's `__objc_*` metadata is parsed into an **Obj-C** side tab (classes → instance
   and class methods, double-click to jump to the IMP), and every method's `-[Class sel]` / `+[Class sel]`
@@ -30,13 +28,14 @@ and responsive on large files.
 - **ARM / Thumb / AArch64:** a raw blob can be opened as **ARM (A32)**, **Thumb/Thumb-2**, or
   **ARM64 (A64)** — the route for embedded-controller firmware (e.g. an optical-drive MediaTek/Renesas
   dump), which is ARM, not x86. A byte-frequency sniff (`push {…,lr}`/`bl` density) pre-selects the
-  instruction set in the open dialog. Analysis is a self-contained Capstone-backed recursive descent
+  instruction set in the open dialog. Recursive-descent analysis
   (from the entry, symbols, and discovered prologues) that separates code from the literal pools ARM
   interleaves with it; the same linear listing, CFG graph, hex view, cross-references and string scan
-  work as for x86. Decoding is behind a small neutral seam, so the x86/x64 Iced path is unchanged.
-  *Limitations:* one instruction set per image (no automatic ARM↔Thumb switching on `BX`/`BLX` yet);
-  the **IL/pseudo-C decompiler, debugger, devirtualizer and C/ASM export are x86/x64-only** and are
-  disabled for ARM images; ARM table branches (`tbb`/`tbh`/`ldr pc,[…]`) are shown but not resolved.
+  work as for x86. The ARM lifter produces IL and pseudo-C for common integer instructions, loads, stores,
+  and branches, including Thumb IT predication. Instructions with unmodeled semantics carry through as
+  assembly. Some recognized encodings are displayed as `.inst` with a mnemonic hint when operand formatting
+  is unavailable. An image uses one instruction set throughout. Table branches (`tbb`/`tbh`/`ldr pc,[…]`) can
+  remain unresolved.
 - **Intel 8051 / MCS-51:** raw microcontroller firmware can be opened as 8051 code and analyzed with a
   built-in decoder and architecture-specific recursive descent. Direct calls/jumps, functions, labels,
   cross-references, strings, and SFR/register operands feed the same listing, call graph, search, and
@@ -102,7 +101,7 @@ and responsive on large files.
   are NUL-padded, participate in Ctrl+Z and *Save Patched As…*, and live-debug rows can be edited in the
   stopped process as an explicitly memory-only change.
 - **Patching (x86/x64):** right-click an instruction → *Patch…* to assemble a replacement (`nop`,
-  `jmp 0x…`, `mov eax, 1`, branches, simple ALU/mov ops — via Iced's encoder) or NOP it out; raw hex
+  `jmp 0x…`, `mov eax, 1`, branches, simple ALU/mov ops) with the built-in patch assembler, or NOP it out; raw hex
   bytes are also accepted. Patches cover whole instructions and NOP-pad the remainder to stay aligned.
   Edits are an in-memory overlay seen everywhere; a patch re-decodes only the changed region and
   splices it into the linear index (no full re-sweep — milliseconds, not seconds), with Ctrl+Z undo.
@@ -122,8 +121,9 @@ and responsive on large files.
   return. Proven no-return calls terminate CFG blocks, so unreachable fallthrough is excluded from
   graphs, decompilation, and code discovery.
 - **Library signatures (FLIRT/FID-lite):** generate relocation-masked prologue signatures from named
-  functions. Signature files placed in the `signatures` folder beside the app automatically identify
-  matching library functions in later analyses.
+  functions. Put DisasmStudio `.sig` files in `signatures` beside the app. Put Hex-Rays FLAIR `.pat`
+  files in `signatures/x86` or `signatures/x64` for the matching architecture. Opening a binary applies
+  matching names to unnamed functions. FLIRT imports use the text `.pat` format.
 - **IL emulation:** emulate one function over the shared Low IL with unknown inputs to resolve constant
   register values, fold always/never-taken predicates, and surface contiguous memory writes such as
   decrypted strings or data. Available from the UI and the headless `emulate` command.
@@ -167,12 +167,15 @@ and responsive on large files.
   (both dereferenced), the **call stack**, and breakpoints, threads and modules. 32-bit targets are
   debugged from the 64-bit host via WOW64.
 - **Managed .NET analysis and debugging:** opening a managed PE shows a namespace/type/member tree,
-  decompiled **C#** and IL, assembly metadata, and extractable embedded resources/assemblies (powered by
-  ILSpy's decompiler). Run source-level .NET 5+/Core and .NET Framework executables through a
+  recovered **C#**, an IL listing, assembly metadata, and extractable embedded resources/assemblies.
+  Run source-level .NET 5+/Core and .NET Framework executables through a
   bitness-matched out-of-process ICorDebug host; set C# line breakpoints, continue/step/restart/detach,
   inspect managed call stacks and locals, and navigate stops back to the decompiled statement. Targets
   requiring administrator rights are handed off to an elevated DisasmStudio instance while preserving
   the project, breakpoints, relevant launch configuration, and working directory.
+  C# recovery handles common expressions, calls, branches, switches, and simple exception regions. Complex
+  compiler-generated code may appear as explicit control flow, and unsupported method bodies show their original
+  IL alongside the C# declaration. The C# view maps both recovered statements and displayed IL to debugger offsets.
 - **Function capture (FunCap):** while native debugging, capture one function or all discovered
   functions and log arguments plus optional return values. Capture each function once for broad,
   low-overhead coverage or every call for detail; dereferenced values annotate the listing and observed
@@ -324,21 +327,28 @@ built lazily when requested, keeping huge files fast.
 
 ## APIs & libraries
 
-A small, deliberate set of dependencies: architecture decoders, the managed decompiler/debugging bridge,
-the OS debugging and symbol APIs, and the .NET base class library.
+DisasmStudio uses architecture decoders, the Windows debugging and symbol APIs, and the .NET base class library.
 
-**Iced (`Iced.Intel`, NuGet 1.21.0)** — the x86/x64 decoder *and* encoder. Everything that touches machine
-code goes through it: `Decoder` for disassembly, the formatter for operand text, `FlowControl`/operand
-metadata for the analysis (calls, branches, jump-table shapes), and the `Encoder`/`BlockEncoder` for the
-*Patch…* assembler.
+**x86/x64 decoding and encoding** — the decoder, Intel-syntax formatter, operand model and patch assembler
+live in `DisasmStudio.Core`. The checked-in x86 encoding table is generated by `tools/import-x86-encodings.py`
+from [pinned AsmJit and Intel XED instruction data](src/DisasmStudio.Core/Disasm/X86Encodings.LICENSE.txt).
+The 64-bit decoder recognizes Intel APX REX2 and extended EVEX encodings, including R16–R31,
+new data destinations, conditional compare/test, stack-pair instructions, and JMPABS.
 
-**Capstone (`Gee.External.Capstone`, NuGet 2.3.0)** — decodes ARM, Thumb/Thumb-2, and AArch64 through the
-neutral disassembly seam. The Intel 8051 decoder is built into `DisasmStudio.Core`.
+To regenerate the table, run `mfile.py just-prep` in the pinned XED checkout, then export the decoder database
+with `python pysrc/xed_to_db.py --xed-dgen=obj/dgen --out=xed-db.json`. Pass the AsmJit JSON, the
+`X86Encodings.tsv` and `X86/Mnemonic.cs` paths, and `--xed xed-db.json` to the repository generator.
 
-**ILSpy decompiler (`ICSharpCode.Decompiler`, NuGet 10.1.0.8386)** — reads managed metadata/resources and
-produces the C# and IL views without loading the target assembly into DisasmStudio's process.
+**ARM-family decoding** — `DisasmStudio.Core` contains the decoder, operand model, and lifter for ARM, Thumb,
+and AArch64. The checked-in encoding index is generated by `tools/generate-arm-encodings.py` from the
+BSD-licensed [Arm AARCHMRS 2025-06 instruction data](https://kernel.googlesource.com/pub/scm/linux/kernel/git/maz/AARCHMRS/+/a4c920e0d9c10b6a1adc6202b59ea4be4e45dfe4).
+The Intel 8051 decoder is also built into `DisasmStudio.Core`.
 
-**ClrDebug + Microsoft DbgShim** — drive ICorDebug in the separate `DisasmStudio.ManagedDbgHost` process.
+**Managed analysis** — reads ECMA-335 metadata and CIL with the .NET PE reader and a decoder maintained in this repo.
+The C# and IL views inspect the target as data without loading or executing its code.
+
+**Managed debugging** — `DisasmStudio.ManagedDbgHost` calls ICorDebug through interop maintained in this repository.
+It uses Microsoft DbgShim for .NET Core runtime startup and the Windows CLR hosting API for .NET Framework.
 The installer ships self-contained x86 and x64 hosts so the debugger host always matches the target's
 bitness and does not require a separately installed .NET runtime.
 

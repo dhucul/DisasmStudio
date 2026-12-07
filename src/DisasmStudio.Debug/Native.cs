@@ -215,6 +215,13 @@ internal static class Native
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern uint ResumeThread(IntPtr hThread);
 
+    internal static bool TryResumeThread(IntPtr thread, out int error)
+    {
+        if (ResumeThread(thread) != uint.MaxValue) { error = 0; return true; }
+        error = Marshal.GetLastWin32Error();
+        return false;
+    }
+
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GetThreadContext(IntPtr hThread, IntPtr lpContext);
     [DllImport("kernel32.dll", SetLastError = true)]

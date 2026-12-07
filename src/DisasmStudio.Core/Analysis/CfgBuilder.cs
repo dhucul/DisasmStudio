@@ -17,7 +17,7 @@ public static class CfgBuilder
         INeutralDisassembler? decoder = null, NoReturnInfo? noReturn = null)
     {
         if (fn.BlocksBuilt) return;
-        lock (fn)
+        lock (fn.BlockGate)
         {
             if (fn.BlocksBuilt) return;
 
@@ -89,7 +89,7 @@ public static class CfgBuilder
                     break; // path ends here
                 case FlowKind.Call:
                 case FlowKind.IndirectCall:
-                    if (noReturn?.IsNoReturnCall(va, instr.DirectTarget) != true) work.Push(fall);
+                    if (noReturn?.TerminatesAtCall(va, instr) != true) work.Push(fall);
                     break;
                 default:
                     work.Push(fall); // ordinary sequential flow
@@ -108,11 +108,25 @@ public static class CfgBuilder
         BasicBlock? cur = null;
         bool terminated = false;
 
+        // Two valid x86 instruction streams can overlap. If address order interrupts
+        // one stream, both its continuation and the intervening stream need a block.
+        ulong? next = null;
         foreach (var (va, instr) in insns)
         {
-            if (cur is null || leaders.Contains(va))
+            if (next is ulong continuation && continuation != va)
             {
-                if (cur is not null && !terminated) cur.Out.Add(new CfgEdge(va, EdgeKind.FallThrough));
+                leaders.Add(va);
+                leaders.Add(continuation);
+            }
+            next = va + (ulong)instr.Length;
+        }
+
+        foreach (var (va, instr) in insns)
+        {
+            if (cur is null || terminated || leaders.Contains(va))
+            {
+                if (cur is not null && !terminated && insns.ContainsKey(cur.End))
+                    cur.Out.Add(new CfgEdge(cur.End, EdgeKind.FallThrough));
                 cur = new BasicBlock { Start = va };
                 blocks.Add(cur);
                 terminated = false;
@@ -121,7 +135,7 @@ public static class CfgBuilder
             cur.InstrVas.Add(va);
             cur.End = va + (ulong)instr.Length;
 
-            if (instr.IsBlockTerminator || noReturn?.IsNoReturnCall(va, instr.DirectTarget) == true)
+            if (instr.IsBlockTerminator || noReturn?.TerminatesAtCall(va, instr) == true)
             {
                 AddTerminatorEdges(instr, va, insns, cur, jumpTables);
                 terminated = true;
@@ -140,15 +154,18 @@ public static class CfgBuilder
                 if (instr.DirectTarget is ulong t && insns.ContainsKey(t))
                     block.Out.Add(new CfgEdge(t, EdgeKind.Taken));
                 if (insns.ContainsKey(fall)) block.Out.Add(new CfgEdge(fall, EdgeKind.FallThrough));
+                block.HasUnresolvedBranch = !instr.DirectTarget.HasValue || block.Out.Count < 2;
                 break;
             case FlowKind.Jump:
                 if (instr.DirectTarget is ulong j && insns.ContainsKey(j))
                     block.Out.Add(new CfgEdge(j, EdgeKind.Jump));
+                block.HasUnresolvedBranch = instr.DirectTarget.HasValue && block.Out.Count == 0;
                 break;
             case FlowKind.IndirectJump:
                 if (jumpTables is not null && jumpTables.TryGetValue(va, out var cases))
-                    foreach (var c in cases)
+                    foreach (var c in cases.Distinct())
                         if (insns.ContainsKey(c)) block.Out.Add(new CfgEdge(c, EdgeKind.Switch));
+                block.HasUnresolvedBranch = block.Out.Count == 0;
                 break;
         }
     }

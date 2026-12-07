@@ -62,6 +62,7 @@ public sealed class ManagedDecompilerView : Grid
     public void SetCurrentLine(int line)
     {
         _currentLine = line;
+        if (line < 0) _pendingStop = null;
         if (line >= 1) MoveCaret(line - 1);   // scrolls the line into view + repaints
         else _surface.InvalidateVisual();
     }
@@ -253,6 +254,7 @@ public sealed class ManagedDecompilerView : Grid
         _lines = [];
         _map = ManagedLineMap.Empty;
         _bpLines.Clear();
+        _pendingStop = null;
         _currentLine = -1;
         _top = 0;
         _caret = -1;
@@ -362,7 +364,7 @@ public sealed class ManagedDecompilerView : Grid
         Rebuild();
     }
 
-    private void Rebuild()
+    private async void Rebuild()
     {
         if (_asm is not { } asm || _node is not { } node) return;
         _path.Text = (_il ? "IL — " : "C# — ") + node.Display;
@@ -376,31 +378,25 @@ public sealed class ManagedDecompilerView : Grid
         _surface.InvalidateVisual();
 
         bool il = _il;
-        Task.Run(() =>
+        (IReadOnlyList<DecompLine> Lines, ManagedLineMap Map) result;
+        try
         {
-            if (il) return (Lines: asm.DecompileIl(node), Map: ManagedLineMap.Empty);
-            var (csLines, csMap) = asm.DecompileCSharpForDebug(node);
-            return (Lines: csLines, Map: csMap);
-        }).ContinueWith(t =>
+            result = await Task.Run(() => il ? (asm.DecompileIl(node), ManagedLineMap.Empty) : asm.DecompileCSharpForDebug(node));
+        }
+        catch (Exception ex)
         {
-            var result = t.IsCompletedSuccessfully
-                ? t.Result
-                : (Lines: (IReadOnlyList<DecompLine>)[new DecompLine(0,
-                    [new AsmToken("// failed: " + (t.Exception?.GetBaseException().Message ?? "unknown error"), AsmTokenKind.Comment)],
-                    0, true)], Map: ManagedLineMap.Empty);
-            Dispatcher.Invoke(() =>
-            {
-                if (seq != _buildSeq || !ReferenceEquals(_asm, asm) || !ReferenceEquals(_node, node)) return;
-                _lines = result.Lines;
-                _map = result.Map;
-                _renderedSeq = seq;   // this build's map is now live
-                RecomputeBreakpointLines();
-                _top = 0; _caret = -1;
-                ConfigureScroll();
-                _surface.InvalidateVisual();
-                ApplyPendingStop();   // if this rebuild was for a stop, highlight + scroll to the line now
-            });
-        });
+            result = ([new DecompLine(0, [new AsmToken("// failed: " + ex.Message, AsmTokenKind.Comment)], 0, true)],
+                ManagedLineMap.Empty);
+        }
+        if (seq != _buildSeq || !ReferenceEquals(_asm, asm) || !ReferenceEquals(_node, node)) return;
+        _lines = result.Lines;
+        _map = result.Map;
+        _renderedSeq = seq;
+        RecomputeBreakpointLines();
+        _top = 0; _caret = -1;
+        ConfigureScroll();
+        _surface.InvalidateVisual();
+        ApplyPendingStop();
     }
 
     private void UpdateModeButtons()

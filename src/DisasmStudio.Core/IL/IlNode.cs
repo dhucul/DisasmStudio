@@ -1,4 +1,5 @@
 using DisasmStudio.Core.Analysis;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.IL;
 
@@ -46,8 +47,8 @@ public abstract record Expr
 public sealed record Const(long Value, int Width) : Expr { public override int Size => Width; }
 
 /// <summary>Architecture-neutral physical-register identity: lowercase name, byte width, and an opaque
-/// arch-private tag. The x86 path stores the Iced <c>Register</c> enum value in <see cref="Tag"/> so its
-/// <see cref="ArchModel"/> can delegate sub-register canonicalization to Iced; ARM leaves the tag 0 and
+/// arch-private tag. The x86 path stores the x86 <c>Register</c> enum value in <see cref="Tag"/> so its
+/// <see cref="ArchModel"/> can canonicalize sub-registers; ARM leaves the tag 0 and
 /// identifies purely by name + width.</summary>
 public readonly record struct RegId(string Name, int Width, int Tag = 0)
 {
@@ -74,7 +75,23 @@ public sealed record BinExpr(BinOp Op, Expr L, Expr R, int Width) : Expr { publi
 public sealed record CmpExpr(CmpOp Op, Expr L, Expr R) : Expr { public override int Size => 1; }
 
 /// <summary>A C-style ternary, used to lower <c>setcc</c>/<c>cmovcc</c> at medium level.</summary>
-public sealed record TernaryExpr(Expr Cond, Expr T, Expr F) : Expr;
+public sealed record TernaryExpr(Expr Cond, Expr T, Expr F) : Expr
+{
+    public override int Size => Math.Max(T.Size, F.Size);
+}
+
+/// <summary>A fixed-width integer operation whose full behavior needs more than one IR operator.</summary>
+public sealed record IntegerIntrinsicExpr(IntegerIntrinsic Op, int Width, params Expr[] Args) : Expr
+{
+    public override int Size => Width;
+}
+
+/// <summary>An indivisible memory update that returns the previous value. A failed comparison writes the previous value back.</summary>
+public sealed record AtomicUpdateExpr(BinOp Op, LoadExpr Memory, Expr Operand, Expr? Compare = null,
+    ConditionCode Condition = ConditionCode.None) : Expr
+{
+    public override int Size => Memory.Size;
+}
 
 /// <summary>A call expression; <see cref="Name"/> is the resolved callee when known.</summary>
 public sealed record CallExpr(Expr Target, IReadOnlyList<Expr> Args, string? Name) : Expr;
@@ -95,13 +112,30 @@ public abstract class Stmt
 }
 
 /// <summary><c>Dest = Src</c>. When <see cref="Dest"/> is a <see cref="LoadExpr"/> this is a store.</summary>
-public sealed class AssignStmt : Stmt { public required Expr Dest; public required Expr Src; }
+public sealed class AssignStmt : Stmt
+{
+    public required Expr Dest;
+    public required Expr Src;
+    /// <summary>Keep this assignment at its original point, including a faulting read or a stack-pair transfer.</summary>
+    public bool MustExecute { get; init; }
+}
+
+/// <summary>Only evaluate the value and destination when the condition is true.</summary>
+public sealed class GuardedAssignStmt : Stmt
+{
+    public required Expr Cond;
+    public required Expr Dest;
+    public required Expr Src;
+}
 
 /// <summary>A call whose return value is discarded.</summary>
 public sealed class CallStmt : Stmt { public required CallExpr Call; }
 
 /// <summary>An unconditional transfer to another block (rendered as goto / fallthrough).</summary>
 public sealed class GotoStmt : Stmt { public ulong Target; }
+
+/// <summary>A transfer to a machine address evaluated at runtime.</summary>
+public sealed class IndirectGotoStmt : Stmt { public required Expr Target; }
 
 /// <summary>A two-way conditional block terminator (Low/Medium IL).</summary>
 public sealed class BranchStmt : Stmt { public required Expr Cond; public ulong IfTrue; public ulong IfFalse; }
@@ -118,7 +152,11 @@ public sealed class SwitchTermStmt : Stmt
 public sealed class ReturnStmt : Stmt { public Expr? Value; }
 
 /// <summary>Verbatim assembly carried through when an instruction is outside the lifted subset.</summary>
-public sealed class AsmStmt : Stmt { public required string Text; }
+public sealed class AsmStmt : Stmt
+{
+    public required string Text;
+    public bool IsIndirectJump { get; init; }
+}
 
 public sealed class NopStmt : Stmt { }
 

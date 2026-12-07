@@ -11,6 +11,7 @@ internal sealed class ManagedDebugSession : IDisposable
     private readonly Dispatcher _dispatcher;
     private readonly ManagedDebugClient _client;
     private int _retired;
+    private bool _exited;
 
     public event Action? Launched;
     public event Action<string>? ModuleLoaded;   // module file name
@@ -32,8 +33,9 @@ internal sealed class ManagedDebugSession : IDisposable
 
     public void Launch(string target, string? args, string? cwd, IReadOnlyList<BpLoc>? bps, bool framework = false)
     {
-        IsRunning = true;
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _retired) != 0, this);
         _client.Start();
+        IsRunning = true;
         _client.Launch(target, args, cwd, bps, framework);
     }
 
@@ -52,13 +54,16 @@ internal sealed class ManagedDebugSession : IDisposable
     {
         _dispatcher.BeginInvoke(() =>
         {
-            if (Volatile.Read(ref _retired) != 0) return;
+            if (Volatile.Read(ref _retired) != 0 || _exited) return;
             switch (ev.Ev)
             {
                 case Mdbg.Launched: Launched?.Invoke(); break;
                 case Mdbg.ModuleLoaded: ModuleLoaded?.Invoke(ev.Module ?? ""); break;
                 case Mdbg.Stopped: IsStopped = true; LastStop = ev; Stopped?.Invoke(ev); break;
-                case Mdbg.Exited: IsRunning = false; IsStopped = false; Exited?.Invoke(ev.Code); break;
+                case Mdbg.Exited:
+                    _exited = true; IsRunning = false; IsStopped = false; LastStop = null;
+                    Exited?.Invoke(ev.Code);
+                    break;
                 case Mdbg.ResumeFailed:
                     IsStopped = true;
                     if (LastStop is { } stop) Stopped?.Invoke(stop);
@@ -74,7 +79,7 @@ internal sealed class ManagedDebugSession : IDisposable
     {
         if (Interlocked.Exchange(ref _retired, 1) != 0) return;
         _client.EventReceived -= OnEvent;
-        IsRunning = false; IsStopped = false;
+        IsRunning = false; IsStopped = false; LastStop = null;
     }
     public void Dispose() { Retire(); _client.Dispose(); }
 }

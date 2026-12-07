@@ -10,8 +10,4 @@
     <ProjectReference Include="..\DisasmStudio.Core\DisasmStudio.Core.csproj" />
   </ItemGroup>
 
-  <ItemGroup>
-    <PackageReference Include="ICSharpCode.Decompiler" Version="10.1.0.8386" />
-  </ItemGroup>
-
 </Project>

@@ -7,7 +7,7 @@ namespace DisasmStudio.Core.Formats;
 /// A parsed thin Mach-O (32/64-bit, little-endian: Intel and Apple-Silicon). Sections come from the
 /// LC_SEGMENT(_64) load commands; names from LC_SYMTAB (nlist); function starts from LC_FUNCTION_STARTS; the
 /// entry point from LC_MAIN. VAs are the link-time virtual addresses directly (dylibs link at 0, like an ELF
-/// PIE). x86_64 decodes through Iced (full pipeline); arm64/arm route to Capstone via <see cref="Arch"/>.
+/// PIE). <see cref="Arch"/> selects the decoder for x86_64, arm64 and arm images.
 /// Objective-C class/method metadata (if present) is parsed into <see cref="ObjC"/> and its method IMPs are
 /// merged into <see cref="Symbols"/> so they name the listing.
 ///

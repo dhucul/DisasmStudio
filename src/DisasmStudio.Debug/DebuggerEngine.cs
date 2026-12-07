@@ -1,6 +1,6 @@
 using System.Collections.Concurrent;
 using DisasmStudio.Core.Unpacking;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Debug;
 
@@ -114,7 +114,7 @@ public sealed partial class DebuggerEngine
     private IntPtr _job;
     public bool Is32 { get; private set; }
 
-    /// <summary>The debuggee is 64-bit. Exists so callers of the many <c>is64</c>-shaped APIs (the Iced decoder
+    /// <summary>The debuggee is 64-bit. Exists so callers of the many <c>is64</c>-shaped APIs (the x86 decoder
     /// factory, <see cref="Unpacking.OepValidator.LooksLikeOep"/>, <see cref="Unpacking.OepScanner"/>) can pass
     /// a value whose name matches the parameter: handing <see cref="Is32"/> to an <c>is64</c> parameter compiles
     /// silently and inverts the decode, which is not something the type system will catch for you.</summary>
@@ -1111,8 +1111,8 @@ public sealed partial class DebuggerEngine
     /// Call while stopped (it may arm/disarm a software int3 or reprogram the debug registers).</summary>
     public void ConfigureBreakpoint(ulong va, string? condition, HitCountMode mode, int target, bool enabled)
     {
-        ConditionExpr.TryParse(condition, out var expr, out var error);
-        if (error is not null) Output?.Invoke($"Breakpoint condition error: {error}");
+        bool parsed = ConditionExpr.TryParse(condition, out var expr, out var error);
+        if (!parsed) Output?.Invoke($"Breakpoint condition error: {error}");
 
         Breakpoint? sw, hw;
         lock (_lock)

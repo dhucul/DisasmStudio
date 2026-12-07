@@ -14,6 +14,9 @@ public static class ByteSearch
 {
     private const int ChunkSize = 1 << 16;   // 64 KiB scan window
 
+    private static readonly Encoding NarrowEncoding = Encoding.GetEncoding(28591,
+        EncoderFallback.ReplacementFallback, DecoderFallback.ReplacementFallback);
+
     /// <summary>Parse "48 8B ?? 05" / "488B05" / "48-8b-05" into bytes + a mask (mask[i]==false ⇒ the byte is
     /// a wildcard). A wildcard byte is written as <c>??</c>. Separators (space, tab, comma, '-', ':') are
     /// ignored. Returns false on an invalid nibble, an odd number of hex digits, or an all-wildcard pattern
@@ -57,9 +60,7 @@ public static class ByteSearch
     {
         if (string.IsNullOrEmpty(text)) return [];
         if (wide) return Encoding.Unicode.GetBytes(text);   // UTF-16LE, as stored in most Windows binaries
-        var b = new byte[text.Length];
-        for (int i = 0; i < text.Length; i++) b[i] = (byte)text[i];
-        return b;
+        return NarrowEncoding.GetBytes(text);
     }
 
     /// <summary>Find the first match at/after <paramref name="start"/> (forward) or at/before it (backward),
@@ -73,75 +74,54 @@ public static class ByteSearch
             throw new ArgumentException("Mask length must equal pattern length.", nameof(mask));
         ulong min = img.MinVa, max = img.MaxVa;
         if (max < min || (ulong)pattern.Length > max - min) return null;
-        if (start < min) start = min;
-        if (start > max - 1) start = max - 1;
+        ulong lastStart = max - (ulong)pattern.Length;
+        if (start < min) start = forward ? min : lastStart;
+        if (start > lastStart) start = forward ? min : lastStart;
 
-        if (forward)
-            // Primary pass finds nothing >= start ⇒ the wrap pass (from the start of the image) is
-            // guaranteed to return a match < start, so there is no double-report.
-            return FindForward(img, start, pattern, mask, token)
-                ?? FindForward(img, min, pattern, mask, token);
+        ulong first = forward ? start : min;
+        ulong last = forward ? lastStart : start;
+        var buffer = new byte[(int)Math.Min(max - min, Math.Min((ulong)Array.MaxLength, (ulong)ChunkSize + (ulong)pattern.Length - 1))];
+        var hit = Scan(first, last);
+        if (hit.HasValue || token.IsCancellationRequested) return hit;
+        if (forward) return start > min ? Scan(min, start - 1) : null;
+        return start < lastStart ? Scan(start + 1, lastStart) : null;
 
-        return FindBackward(img, start, pattern, mask, token)
-            ?? FindBackward(img, max - 1, pattern, mask, token);
-    }
-
-    /// <summary>First match whose start VA is >= <paramref name="from"/> (scanning up to MaxVa).</summary>
-    private static ulong? FindForward(IBinaryImage img, ulong from, byte[] pat, bool[]? mask, CancellationToken token)
-    {
-        int len = pat.Length;
-        ulong min = img.MinVa, max = img.MaxVa;
-        if (from < min) from = min;
-        var buf = new byte[ChunkSize + len - 1];
-
-        ulong pos = from;
-        while (pos <= max && (ulong)len <= max - pos)
+        ulong? Scan(ulong from, ulong through)
         {
-            if (token.IsCancellationRequested) return null;
-            int want = (int)Math.Min((ulong)buf.Length, max - pos);
-            int read = img.ReadVa(pos, buf.AsSpan(0, want));
-            if (read == 0)
+            ulong end = through + (ulong)pattern.Length;
+            ulong pos = from;
+            int retained = 0;
+            ulong? latest = null;
+            while (pos < end)
             {
-                // Jump to the next surfaced mapped region; ELF and Mach-O sections need not be page-aligned.
-                ulong next = max;
-                if (img.HeaderRegion is { } header && header.StartVa > pos)
-                    next = Math.Min(next, header.StartVa);
-                foreach (var section in img.Sections)
-                    if (section.StartVa > pos)
-                        next = Math.Min(next, section.StartVa);
-
-                if (next <= pos || next >= max) break;
-                pos = next;
-                continue;
+                if (token.IsCancellationRequested) return null;
+                int want = (int)Math.Min((ulong)(buffer.Length - retained), end - pos);
+                int read = img.ReadVa(pos, buffer.AsSpan(retained, want));
+                if (read == 0)
+                {
+                    ulong next = end;
+                    if (img.HeaderRegion is { } header && header.StartVa > pos)
+                        next = Math.Min(next, header.StartVa);
+                    foreach (var section in img.Sections)
+                        if (section.StartVa > pos) next = Math.Min(next, section.StartVa);
+                    pos = next;
+                    retained = 0;
+                    continue;
+                }
+                int count = retained + read;
+                ulong baseVa = pos - (ulong)retained;
+                for (int i = 0; i <= count - pattern.Length; i++)
+                {
+                    if (!Matches(buffer, i, pattern, mask)) continue;
+                    latest = baseVa + (ulong)i;
+                    if (forward) return latest;
+                }
+                pos += (ulong)read;
+                retained = Math.Min(count, pattern.Length - 1);
+                Array.Copy(buffer, count - retained, buffer, 0, retained);
             }
-            if (read < len) { pos += (ulong)read; continue; }   // short mapped tail: no full pattern fits
-
-            int limit = read - len;   // last start index in buf that holds a full pattern
-            for (int i = 0; i <= limit; i++)
-                if (Matches(buf, i, pat, mask)) return pos + (ulong)i;
-
-            pos += (ulong)(read - (len - 1));   // keep (len-1) overlap so a boundary-straddling match is caught
+            return latest;
         }
-        return null;
-    }
-
-    /// <summary>Last match whose start VA is &lt;= <paramref name="from"/>. Implemented on top of the
-    /// gap-robust forward scan (resuming past each hit), so its total work is a single forward sweep of
-    /// [MinVa, from].</summary>
-    private static ulong? FindBackward(IBinaryImage img, ulong from, byte[] pat, bool[]? mask, CancellationToken token)
-    {
-        ulong? last = null;
-        ulong pos = img.MinVa;
-        while (true)
-        {
-            var hit = FindForward(img, pos, pat, mask, token);
-            if (hit is null || hit.Value > from) break;
-            last = hit;
-            if (hit.Value == ulong.MaxValue) break;   // overflow guard
-            pos = hit.Value + 1;
-            if (token.IsCancellationRequested) break;
-        }
-        return last;
     }
 
     private static bool Matches(byte[] buf, int off, byte[] pat, bool[]? mask)

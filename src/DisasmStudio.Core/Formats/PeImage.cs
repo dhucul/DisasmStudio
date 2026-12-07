@@ -27,7 +27,14 @@ public sealed class PeImage : IBinaryImage, IDisposable
         _f = f;
         FilePath = path;
         _peHeader = _f.ReadI32(0x3C);
+        OptMagic = _f.ReadU16(OptHeader);
+        Machine = _f.ReadU16(FileHeader);
+        SizeOfOptionalHeader = _f.ReadU16(FileHeader + 16);
         Validate();
+        Arch = Machine switch { 0x014C => Architecture.X86, 0x8664 => Architecture.X64, _ => Architecture.Arm64 };
+        // Keep the loaded layout consistent with the cached section addresses through header edits.
+        ImageBase = Is64Bit ? _f.ReadU64(OptHeader + 24) : _f.ReadU32(OptHeader + 28);
+        SizeOfHeaders = Math.Min(_f.ReadU32(OptHeader + 60), (uint)_f.Length);
         if (ImageBase > ulong.MaxValue - SizeOfHeaders)
             throw new BinaryFormatException("PE header virtual range overflows.");
 
@@ -51,15 +58,9 @@ public sealed class PeImage : IBinaryImage, IDisposable
     public BinaryFormat Format => BinaryFormat.Pe;
     public string FormatName => "PE";
     public int Bitness => Is64Bit ? 64 : 32;
-    public Architecture Arch => Machine switch
-    {
-        0x014C => Architecture.X86,
-        0x8664 => Architecture.X64,
-        0xAA64 => Architecture.Arm64,
-        _ => throw new BinaryFormatException($"Unsupported PE machine 0x{Machine:X}."),
-    };
+    public Architecture Arch { get; }
     public string ArchName => Machine switch { 0x014C => "x86", 0x8664 => "x64", 0xAA64 => "arm64", _ => $"0x{Machine:X}" };
-    public ulong ImageBase => Is64Bit ? _f.ReadU64(OptHeader + 24) : _f.ReadU32(OptHeader + 28);
+    public ulong ImageBase { get; }
     public ulong EntryVa => ImageBase + _f.ReadU32(OptHeader + 16);
     public bool IsDll => (_f.ReadU16(FileHeader + 18) & 0x2000) != 0;   // COFF Characteristics: IMAGE_FILE_DLL
     public IReadOnlyList<Section> Sections => _sections;
@@ -78,6 +79,8 @@ public sealed class PeImage : IBinaryImage, IDisposable
     public IReadOnlyList<ulong> FunctionStarts => _runtimeFunctions;
     public IReadOnlyDictionary<ulong, ImportEntry> ImportsByIatVa { get; }
     public int BackingLength => _f.Length;
+    /// <summary>Snapshot the open PE in file order, including completed patch groups.</summary>
+    public byte[] ReadFileSnapshot() => _f.ReadSnapshot();
 
     public ulong MinVa => ImageBase;
     public ulong MaxVa
@@ -186,12 +189,12 @@ public sealed class PeImage : IBinaryImage, IDisposable
     // ---- PE header fields ----
     private int OptHeader => _peHeader + 24;
     private int FileHeader => _peHeader + 4;
-    private ushort OptMagic => _f.ReadU16(OptHeader);
+    private ushort OptMagic { get; }
     private bool Is64Bit => OptMagic == 0x20B;
-    private ushort Machine => _f.ReadU16(FileHeader + 0);
+    private ushort Machine { get; }
     private ushort NumberOfSections => _f.ReadU16(FileHeader + 2);
-    private ushort SizeOfOptionalHeader => _f.ReadU16(FileHeader + 16);
-    private uint SizeOfHeaders => Math.Min(_f.ReadU32(OptHeader + 60), (uint)_f.Length);
+    private ushort SizeOfOptionalHeader { get; }
+    private uint SizeOfHeaders { get; }
     private uint NumberOfRvaAndSizes => _f.ReadU32(OptHeader + (Is64Bit ? 108 : 92));
     private int DataDirBase => OptHeader + (Is64Bit ? 112 : 96);
     private int SectionTableOffset => OptHeader + SizeOfOptionalHeader;
@@ -199,7 +202,8 @@ public sealed class PeImage : IBinaryImage, IDisposable
 
     private (uint Rva, uint Size) DataDir(int index)
     {
-        if ((uint)index >= NumberOfRvaAndSizes) return (0, 0);
+        int slots = (SectionTableOffset - DataDirBase) / 8;
+        if (index < 0 || index >= slots || (uint)index >= NumberOfRvaAndSizes) return (0, 0);
         int off = DataDirBase + index * 8;
         return (_f.ReadU32(off), _f.ReadU32(off + 4));
     }
@@ -207,6 +211,86 @@ public sealed class PeImage : IBinaryImage, IDisposable
     /// <summary>A data-directory entry (RVA, Size), or (0,0) if absent — used to structure-parse the
     /// import/export/TLS/debug tables for the listing.</summary>
     public (uint Rva, uint Size) DataDirectory(int index) => DataDir(index);
+
+    /// <summary>File-backed base relocation blocks contain page RVAs and packed fixups.
+    /// Only exclude the validated prefix, since writable data may follow a malformed block.</summary>
+    internal (ulong Start, ulong End) BaseRelocationBlocks()
+    {
+        const int relocIndex = 5;
+        if (DataDirBase + (relocIndex + 1) * 8 > SectionTableOffset) return default;
+        var (rva, size) = DataDir(relocIndex);
+        ulong start = ImageBase + rva;
+        if (rva == 0 || size < 8 || !TryFileSpan(start, 8, out int offset, out int available))
+            return default;
+        int limit = (int)Math.Min(size, (uint)available);
+        int pos = 0;
+        while (limit - pos >= 8)
+        {
+            uint page = _f.ReadU32(offset + pos), length = _f.ReadU32(offset + pos + 4);
+            if ((page & 0xFFF) != 0 || length < 8 || (length & 1) != 0 || length > limit - pos) break;
+            pos += (int)length;
+        }
+        return pos == 0 ? default : (start, start + (uint)pos);
+    }
+
+    /// <summary>In a dynamically rebased x86 image, an absolute in-image pointer needs a
+    /// HIGHLOW fixup at its storage address. A partial or unfamiliar table cannot establish
+    /// absence of a fixup, so leave heuristic pointer discovery enabled in that case.</summary>
+    internal HashSet<ulong>? AbsolutePointerFixups((ulong Start, ulong End) blocks, CancellationToken token)
+    {
+        if (blocks.Start == 0 || Machine != 0x14C || Is64Bit || (_f.ReadU16(OptHeader + 70) & 0x40) == 0
+            || (_f.ReadU16(FileHeader + 18) & 1) != 0) return null;
+        var (_, size) = DataDir(5);
+        if (blocks.End - blocks.Start != size || size > 4 * 1024 * 1024) return null;
+        uint imageSize = _f.ReadU32(OptHeader + 56);
+        var bytes = ReadBytesAtVa(blocks.Start, (int)size);
+        if (bytes.Length != size || imageSize < 4) return null;
+        var slots = new HashSet<ulong>();
+        for (int block = 0; block < bytes.Length;)
+        {
+            if (token.IsCancellationRequested || bytes.Length - block < 8) return null;
+            uint page = BitConverter.ToUInt32(bytes, block);
+            int length = BitConverter.ToInt32(bytes, block + 4);
+            if ((page & 0xFFF) != 0 || page >= imageSize || length < 8 || (length & 3) != 0
+                || length > bytes.Length - block) return null;
+            for (int i = block + 8; i < block + length; i += 2)
+            {
+                ushort entry = BitConverter.ToUInt16(bytes, i);
+                int type = entry >> 12;
+                if (type == 0) continue;
+                uint rva = page + (uint)(entry & 0xFFF);
+                if (type != 3 || rva > imageSize - 4) return null;
+                slots.Add(ImageBase + rva);
+            }
+            block += length;
+        }
+        return slots.Count == 0 ? null : slots;
+    }
+
+    /// <summary>The volatile access table holds 32-bit instruction RVAs. Its slots can look
+    /// like absolute code pointers when a large PE is loaded at a low base address.</summary>
+    internal (ulong Start, ulong End) VolatileAccessTable()
+    {
+        const int loadConfigIndex = 10;
+        if (DataDirBase + (loadConfigIndex + 1) * 8 > SectionTableOffset) return default;
+        var (rva, size) = DataDir(loadConfigIndex);
+        int field = Is64Bit ? 0x100 : 0xA0; // IMAGE_LOAD_CONFIG_DIRECTORY.VolatileMetadataPointer
+        int required = field + PointerSize;
+        if (rva == 0 || size < 4 || !TryFileSpan(ImageBase + rva, required, out int config, out int available))
+            return default;
+        // Some PE32 files advertise a legacy 64-byte directory. The structure carries its own size.
+        uint configSize = _f.ReadU32(config);
+        if (configSize < required || configSize > available) return default;
+        ulong metadata = Is64Bit ? _f.ReadU64(config + field) : _f.ReadU32(config + field);
+        if (!TryFileSpan(metadata, 24, out int header, out available)) return default;
+        uint headerSize = _f.ReadU32(header);
+        if (headerSize < 24 || headerSize > available) return default;
+        uint tableRva = _f.ReadU32(header + 8), bytes = _f.ReadU32(header + 12);
+        ulong start = ImageBase + tableRva;
+        if (tableRva == 0 || bytes == 0 || bytes % 4 != 0 || bytes > int.MaxValue
+            || !TryFileSpan(start, (int)bytes, out _, out _)) return default;
+        return (start, start + bytes);
+    }
 
     private int RvaToOffset(uint rva)
     {
@@ -497,7 +581,9 @@ public sealed class PeImage : IBinaryImage, IDisposable
             throw new BinaryFormatException($"Unsupported optional header magic 0x{magic:X}.");
         if (Machine is not (0x014C or 0x8664 or 0xAA64))
             throw new BinaryFormatException($"Unsupported PE machine 0x{Machine:X}.");
-        if (Machine == 0xAA64 && magic != 0x20B)
-            throw new BinaryFormatException("ARM64 PE images must use the PE32+ optional header.");
+        if ((Machine == 0x014C) != (magic == 0x10B))
+            throw new BinaryFormatException("PE machine and optional header bitness disagree.");
+        if (SizeOfOptionalHeader < (Is64Bit ? 112 : 96) || !_f.InBounds(OptHeader, SizeOfOptionalHeader))
+            throw new BinaryFormatException("Truncated PE optional header.");
     }
 }

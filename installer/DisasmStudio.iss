@@ -9,7 +9,7 @@
 ;  clutters bin\Release\net10.0-windows\ next to the framework-dependent dev-run exe.)
 
 #define MyAppName "DisasmStudio"
-#define MyAppVersion "2.38.15"
+#define MyAppVersion "2.38.17"
 #define MyAppPublisher "David Hucul"
 #define MyAppExeName "DisasmStudio.exe"
 #define PublishDir "payload"
@@ -50,6 +50,14 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[InstallDelete]
+Type: files; Name: "{app}\mdbghost\win-x64\ClrDebug.dll"
+Type: files; Name: "{app}\mdbghost\win-x86\ClrDebug.dll"
+Type: files; Name: "{app}\ICSharpCode.Decompiler.dll"
+Type: files; Name: "{app}\Gee.External.Capstone.dll"
+Type: files; Name: "{app}\capstone.dll"
+Type: files; Name: "{app}\Iced.dll"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

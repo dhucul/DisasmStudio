@@ -23,7 +23,7 @@
                 <Border ToolBar.OverflowMode="Always" Style="{StaticResource ToolBarDivider}" />
                 <Button ToolBar.OverflowMode="Always" Content="Save ASM…" Click="OnSaveAsm" ToolTip="Export the full disassembly listing to a .asm file" />
                 <Button ToolBar.OverflowMode="Always" Content="Save C…" Click="OnSaveC" ToolTip="Export the decompiled Pseudo-C of all functions to a .c file" />
-                <Button ToolBar.OverflowMode="Always" Content="Gen Signatures…" Click="OnGenerateSignatures" ToolTip="FLIRT/FID-style: write masked prologue signatures for this binary's named functions to a .sig file. Drop .sig files in the 'signatures' folder beside the app and they auto-name matching functions when you open other binaries." />
+                <Button ToolBar.OverflowMode="Always" Content="Gen Signatures…" Click="OnGenerateSignatures" ToolTip="Generate DisasmStudio .sig files. To load FLAIR .pat files, place them in signatures/x86 or signatures/x64 beside the app." />
                 <Border Style="{StaticResource ToolBarDivider}" />
                 <Button x:Name="DbgRunBtn" Style="{StaticResource RunButton}" Content="▶ Run" Click="OnDebugRun" Margin="0,3,0,3" ToolTip="Run / continue (F5)" />
                 <Button x:Name="StepIntoBtn" Style="{StaticResource StepButton}" Content="⤓ Into" Click="OnStepInto" Margin="6,3,0,3" IsEnabled="False" ToolTip="Step into (F7)" />
@@ -177,6 +177,9 @@
                 <!-- Managed (.NET) decompiler — visible only for .NET assemblies. -->
                 <TabItem Header="C#" x:Name="ManagedTab" Visibility="Collapsed">
                     <ctl:ManagedDecompilerView x:Name="Managed" />
+                </TabItem>
+                <TabItem Header="Function Assembly" x:Name="FunctionAssemblyTab">
+                    <ctl:FunctionAssemblyView x:Name="FunctionAssembly" />
                 </TabItem>
             </TabControl>
 

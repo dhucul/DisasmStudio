@@ -6,7 +6,7 @@ namespace DisasmStudio.Core.Analysis;
 
 /// <summary>
 /// Analysis for Intel 8051/MCS-51 raw images, parallel to <see cref="AnalysisEngine"/> and
-/// <see cref="ArmAnalyzer"/> but self-contained so the x86 (Iced) and ARM (Capstone) pipelines are
+/// <see cref="ArmAnalyzer"/> but self-contained so the x86 and ARM pipelines are
 /// untouched. Recursive descent over the hand-written <see cref="I8051Disassembler"/> (routed through
 /// <see cref="NeutralDisasm.For"/>) from legitimate roots — the entry, any symbols, and every executable
 /// section start (a raw blob has one, so the code is always reached even with no user-set entry) — marks

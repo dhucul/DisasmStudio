@@ -7,7 +7,7 @@ namespace DisasmStudio.Core.Formats;
 /// stripped binary with none — are synthesised from the PT_LOAD program headers. Function/data names come
 /// from .symtab / .dynsym; dynamic imports come from the PLT relocations (.rela.plt / .rel.plt). VAs are the
 /// ELF virtual addresses directly (ImageBase is 0), so a PIE/ET_DYN object is shown at its link-time VAs.
-/// x86/x64 decode through Iced; EM_ARM/EM_AARCH64 route to Capstone via <see cref="Arch"/>.
+/// The selected decoder follows <see cref="Arch"/> for x86/x64, EM_ARM and EM_AARCH64.
 /// </summary>
 public sealed class ElfImage : IBinaryImage, IDisposable
 {

@@ -17,7 +17,7 @@ public static class SourceExporter
     // ---- disassembly (.asm) ----
 
     /// <summary>Write the entire linear listing. Routes through the architecture-neutral decoder seam, so it
-    /// handles both x86/x64 (Iced) and ARM/Thumb/AArch64 (Capstone) images with identical output.</summary>
+    /// handles x86/x64 and ARM-family images through the same export path.</summary>
     public static void WriteAsm(TextWriter w, AnalysisResult r, IProgress<int>? progress = null, CancellationToken ct = default, IInstructionDecoder? decoder = null)
     {
         using var dis = NeutralDisasm.For(r.AnalysisImage, r.Names, decoder);
@@ -78,8 +78,32 @@ public static class SourceExporter
     private static void WriteAsmLine(TextWriter w, AnalysisResult r, INeutralDisassembler dis, long line, ulong va, int digits)
     {
         string addr = va.ToString("X" + digits);
+        int paddingLength = r.Linear.PaddingLengthAt(line);
+        if (paddingLength > 0)
+        {
+            var padding = r.Image.ReadBytesAtVa(va, paddingLength);
+            string? label = r.Comments.GetValueOrDefault(va) ?? LinearIndex.PaddingComment(r.Linear.KindAt(line));
+            w.WriteLine($"{addr}    {ByteDataText(padding)}   ; {label}");
+            return;
+        }
+        if (r.Linear.IsPointerDataAt(line) && r.Image.ReadBytesAtVa(va, r.Image.Bitness / 8) is { Length: 4 or 8 } ptr)
+        {
+            ulong target = ptr.Length == 8 ? BitConverter.ToUInt64(ptr) : BitConverter.ToUInt32(ptr);
+            string pointerText = $"{(ptr.Length == 8 ? "dq" : "dd")} {r.NameFor(target) ?? $"0x{target:X8}"}";
+            if (r.Comments.TryGetValue(va, out var label)) pointerText += "   ; " + label;
+            w.WriteLine($"{addr}    {pointerText}");
+            return;
+        }
         if (r.Linear.IsDataAt(line))
         {
+            if (r.Linear.KindAt(line) == LinearLineKind.DispatchOperandData
+                && r.Image.ReadBytesAtVa(va, sizeof(uint)) is { Length: sizeof(uint) } operand)
+            {
+                string operandText = $"dd 0x{BitConverter.ToUInt32(operand):X8}";
+                if (r.Comments.TryGetValue(va, out var label)) operandText += "   ; " + label;
+                w.WriteLine($"{addr}    {operandText}");
+                return;
+            }
             long len = line + 1 < r.Linear.Count ? (long)(r.Linear.VaAt(line + 1) - va) : 1;
             var bytes = r.Image.ReadBytesAtVa(va, (int)Math.Clamp(len, 1, 256));
             // ARM firmware holds numeric tables in the printable range; require a run longer than a word
@@ -100,6 +124,11 @@ public static class SourceExporter
     private static string DataText(byte[] b, int minLen = 3)
     {
         if (TryString(b, minLen, out var s)) return $"db {s}";
+        return ByteDataText(b);
+    }
+
+    private static string ByteDataText(byte[] b)
+    {
         var parts = b.Take(16).Select(x => $"0x{x:X2}");
         return "db " + string.Join(", ", parts) + (b.Length > 16 ? ", …" : "");
     }
@@ -208,7 +237,7 @@ public static class SourceExporter
                 else if (tok.Kind != AsmTokenKind.Symbol) continue;
                 else if (tok.Text.StartsWith("loc_"))                          // a label: definition `loc_X:` or a goto target
                     (next && t[k + 1].Text.StartsWith(":") ? definedLabels : usedLabels).Add(tok.Text);
-                else if (next && t[k + 1].Text.StartsWith("(") && !tok.Text.StartsWith("__"))
+                else if (next && t[k + 1].Text.StartsWith("(") && (!tok.Text.StartsWith("__") || tok.Text.StartsWith("__x86_")))
                     protos.Add(tok.Text);                                       // __rol/__ror/__icall are macros/helpers
             }
             rendered.Add(new string(' ', ln.Indent * 4) + string.Concat(t.Select(x => x.Text)));
@@ -236,6 +265,7 @@ public static class SourceExporter
         w.WriteLine("#define __rol(a, b) (a)");
         w.WriteLine("#define __ror(a, b) (a)");
         w.WriteLine("int64_t __icall();   /* indirect-call placeholder (unspecified args) */");
+        w.WriteLine("int64_t __indirect_jump(uintptr_t target); /* terminal transfer outside the recovered graph */");
         w.WriteLine();
         w.WriteLine("int64_t " + string.Join(", ", ExprWriter.FlagGlobals) + ";   /* condition / unknown placeholders */");
         w.WriteLine();

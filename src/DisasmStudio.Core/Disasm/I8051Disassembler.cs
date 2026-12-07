@@ -6,11 +6,10 @@ namespace DisasmStudio.Core.Disasm;
 /// <summary>
 /// The Intel 8051 / MCS-51 <see cref="INeutralDisassembler"/> — a hand-written decoder for the 8-bit
 /// microcontroller core used by MediaTek/PLDS optical-drive firmware (and countless embedded ROMs).
-/// Neither Iced (x86-only) nor Capstone (no 8051) covers it, so this is a self-contained decoder over the
-/// full 256-opcode map: 1–3-byte instructions, a 16-bit code space, and branch targets that are absolute
+/// The decoder covers the full 256-opcode map: 1–3-byte instructions, a 16-bit code space, and branch targets that are absolute
 /// (LJMP/LCALL), 11-bit page-relative (AJMP/ACALL), or PC-relative (SJMP and the conditional jumps).
 /// Addresses are treated as VAs so a raw image loaded at base 0 resolves branch targets directly. Not
-/// thread-safe — one instance per view/analysis thread (matches the Iced/ARM paths).
+/// thread-safe — one instance per view/analysis thread (matches the x86/ARM paths).
 /// </summary>
 public sealed class I8051Disassembler : INeutralDisassembler
 {
@@ -84,6 +83,10 @@ public sealed class I8051Disassembler : INeutralDisassembler
             or 0x23 or 0x32 or 0x33 or 0x73 or 0x83 or 0x84 or 0x93 or 0xA3 or 0xA4 or 0xA5
             or 0xB3 or 0xC3 or 0xC4 or 0xC6 or 0xC7 or 0xD3 or 0xD4 or 0xD6 or 0xD7 or 0xE0
             or 0xE2 or 0xE3 or 0xE4 or 0xE6 or 0xE7 or 0xF0 or 0xF2 or 0xF3 or 0xF4 or 0xF6 or 0xF7)
+            return 1;
+        // ADD, ADDC, ORL, ANL, XRL and SUBB A,@Ri encode Ri in the opcode.
+        if (op is 0x26 or 0x27 or 0x36 or 0x37 or 0x46 or 0x47
+            or 0x56 or 0x57 or 0x66 or 0x67 or 0x96 or 0x97)
             return 1;
         int hi = op & 0xF0, lo = op & 0x0F;
         if (lo >= 0x08 && hi is 0x00 or 0x10 or 0x20 or 0x30 or 0x40 or 0x50 or 0x60
@@ -249,7 +252,7 @@ public sealed class I8051Disassembler : INeutralDisassembler
                 else if (op is >= 0xD8 and <= 0xDF) { m = "DJNZ"; target = Rel(b1); flow = FlowKind.CondJump; oper = $"R{r},{Tgt(target.Value)}"; }
                 else if (op is >= 0xE8 and <= 0xEF) { m = "MOV"; oper = $"A,R{r}"; }
                 else if (op is >= 0xF8 and <= 0xFF) { m = "MOV"; oper = $"R{r},A"; }
-                else if ((op & 0x1F) == 0x01)      // AJMP / ACALL (addr11)
+                else if ((op & 0x0F) == 0x01)      // AJMP / ACALL (addr11)
                 {
                     target = A11();
                     if ((op & 0x10) != 0) { m = "ACALL"; flow = FlowKind.Call; }

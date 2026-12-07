@@ -8,7 +8,7 @@
 
   <!--
     Shared IPC contract between the WPF app and the out-of-process managed-debug host
-    (DisasmStudio.ManagedDbgHost). Plain DTOs only — no ClrDebug/dbgshim dependency here, so the
+    (DisasmStudio.ManagedDbgHost). Plain DTOs only, so the
     WPF process never loads the CLR debugging API (that lives entirely in the bitness-matched host).
   -->
 

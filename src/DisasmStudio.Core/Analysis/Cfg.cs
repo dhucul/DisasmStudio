@@ -13,6 +13,8 @@ public sealed class BasicBlock
     public ulong End { get; set; }                 // exclusive
     public List<ulong> InstrVas { get; } = [];
     public List<CfgEdge> Out { get; } = [];
+    internal ulong? ProvenBranchTarget { get; init; }
+    internal bool HasUnresolvedBranch { get; set; }
 
     // Layout fields filled by the graph view (kept here so layout is computed once).
     public double X, Y, Width, Height;
@@ -28,6 +30,7 @@ public sealed class Function
     public required string Name { get; set; }
     /// <summary>True when interprocedural analysis proved that no normal path returns to the caller.</summary>
     public bool IsNoReturn { get; init; }
+    internal object BlockGate { get; } = new();
     private List<BasicBlock>? _blocks;
 
     /// <summary>The VA the CFG actually begins at. Equal to <see cref="Va"/> except when the entry was
@@ -35,7 +38,7 @@ public sealed class Function
     /// a code pointer that pointed into the middle of an instruction). Set when the CFG is built.</summary>
     public ulong EntryVa { get; private set; }
 
-    public void InvalidateBlocks() { lock (this) Volatile.Write(ref _blocks, null); }
+    public void InvalidateBlocks() { lock (BlockGate) Volatile.Write(ref _blocks, null); }
 
     public bool BlocksBuilt => Volatile.Read(ref _blocks) is not null;
     public IReadOnlyList<BasicBlock> Blocks => Volatile.Read(ref _blocks) ?? [];

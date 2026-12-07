@@ -137,7 +137,7 @@ internal static class HelpDialog
         });
         panel.Children.Add(new TextBlock
         {
-            Text = "Loads PE / ELF / raw binaries and disassembles x86/x64 (via Iced). A virtualized linear listing, " +
+            Text = "Loads PE / ELF / raw binaries and disassembles x86/x64. A virtualized linear listing, " +
                    "per-function control-flow graph, and an editable hex view; a multi-level IL + Pseudo-C " +
                    "decompiler; and a live user-mode debugger with software/hardware breakpoints, stepping, and " +
                    "FunCap-style function capture.",

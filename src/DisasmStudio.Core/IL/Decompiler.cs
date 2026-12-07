@@ -4,7 +4,7 @@ using DisasmStudio.Core.Disasm;
 namespace DisasmStudio.Core.IL;
 
 /// <summary>Lifts a function's instructions to Low IL. Implemented by the x86/x64 <see cref="Lifter"/>
-/// (Iced) and the ARM-family <see cref="ArmLifter"/> (Capstone); both produce the same neutral IL.</summary>
+/// and the ARM-family <see cref="ArmLifter"/>. Both produce the same neutral IL.</summary>
 public interface ILifter
 {
     LiftedFunction Lift(Function fn);
@@ -20,8 +20,16 @@ public static class Decompiler
 {
     private const int MaxBlocks = 6000;
 
+    private static Function PrepareForDecompilation(Function fn, AnalysisResult result, IInstructionDecoder? decoder)
+    {
+        if (!fn.BlocksBuilt) BuildCfg(fn, result, decoder);
+        if (result.AnalysisImage.IsNonX86 || fn.Blocks.Count <= MaxBlocks && !fn.Blocks.Any(b => b.HasUnresolvedBranch))
+            return fn;
+        return X86FlagReachability.TryReduce(fn, decoder ?? new Disassembler(result.AnalysisImage), MaxBlocks) ?? fn;
+    }
+
     /// <summary>Lift to Low IL with the right front-end for the image's architecture. <paramref name="decoder"/>,
-    /// when supplied, reads live process memory (ARM already reads via the image, so only the Iced path needs it).</summary>
+    /// when supplied, reads live process memory (ARM already reads via the image, so only the x86 path needs it).</summary>
     private static LiftedFunction LiftLow(Function fn, AnalysisResult result, IInstructionDecoder? decoder = null)
     {
         var image = result.AnalysisImage;
@@ -46,7 +54,7 @@ public static class Decompiler
             if (result.AnalysisImage.ImportsByIatVa.TryGetValue(fn.Va, out var imp))
                 return Note(fn.Va, $"// import slot -> {imp.Module}!{imp.Name} (data, not code)");
 
-            if (!fn.BlocksBuilt) BuildCfg(fn, result, decoder);
+            fn = PrepareForDecompilation(fn, result, decoder);
             if (fn.Blocks.Count == 0) return Note(fn.Va, "// no code recovered for this function");
             if (fn.Blocks.Count > MaxBlocks) return Note(fn.Va, $"// function too large to decompile ({fn.Blocks.Count} blocks)");
 
@@ -110,7 +118,7 @@ public static class Decompiler
             if (result.AnalysisImage.ImportsByIatVa.TryGetValue(fn.Va, out var imp))
                 return NoteLines(fn.Va, $"/* import slot -> {imp.Module}!{imp.Name} (data, not code) */");
 
-            if (!fn.BlocksBuilt) BuildCfg(fn, result, decoder);
+            fn = PrepareForDecompilation(fn, result, decoder);
             if (fn.Blocks.Count == 0) return NoteLines(fn.Va, "/* no code recovered */");
             if (fn.Blocks.Count > MaxBlocks) return NoteLines(fn.Va, $"/* function too large to decompile ({fn.Blocks.Count} blocks) */");
 

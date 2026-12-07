@@ -31,7 +31,16 @@ public sealed record NonInvasiveDumpResult(
     bool Ok, ulong ImageBase, int Bitness, uint SizeOfImage,
     int ModuleCount, int ExportCount, int ImportsResolved, int ImportsUnresolved,
     double HottestExecEntropy, string? HottestExecSection,
-    string? OutputPath, string? Error, string Log, string? RawOutputPath = null, string? SnapshotOutputPath = null);
+    string? OutputPath, string? Error, string Log, string? RawOutputPath = null, string? SnapshotOutputPath = null)
+{
+    internal NonInvasiveDumpResult WithResumeStatus(int pid, int status, Action<string>? report)
+    {
+        if (status >= 0) return this;
+        string message = $"Could not resume process {pid} (NTSTATUS 0x{status:X8}).";
+        report?.Invoke(message);
+        return this with { Ok = false, Error = Error is null ? message : $"{Error} {message}", Log = Log + message + Environment.NewLine };
+    }
+}
 
 /// <summary>
 /// Dumps a running process's main image to a clean, re-analyzable PE <b>without debugging it</b>. Where the
@@ -75,7 +84,18 @@ public static class NonInvasiveDumper
             return Fail($"OpenProcess(pid {pid}) failed (Win32 error {Marshal.GetLastWin32Error()}). The process may have exited, or be higher-integrity — try running DisasmStudio as administrator.");
 
         bool suspended = false;
-        try
+        int resumeStatus = 0;
+        NonInvasiveDumpResult result;
+        try { result = Capture(); }
+        catch (Exception ex) { result = Fail("Unexpected error: " + ex.Message); }
+        finally
+        {
+            try { if (suspended) resumeStatus = Native.NtResumeProcess(h); }
+            finally { Native.CloseHandle(h); }
+        }
+        return result.WithResumeStatus(pid, resumeStatus, report);
+
+        NonInvasiveDumpResult Capture()
         {
             var modules = EnumerateModules(h, pid, out string? mainPath, out ulong mainBase);
             if (mainBase == 0 || modules.Count == 0)
@@ -185,15 +205,6 @@ public static class NonInvasiveDumper
 
             return new NonInvasiveDumpResult(true, mainBase, bitness, sizeOfImage, resolver.ModuleCount,
                 resolver.ExportCount, iat.Resolved, iat.Unresolved, hotEnt, hotName, outputPath, null, sb.ToString(), rawPath, snapPath);
-        }
-        catch (Exception ex)
-        {
-            return Fail("Unexpected error: " + ex.Message);
-        }
-        finally
-        {
-            if (suspended) Native.NtResumeProcess(h);
-            Native.CloseHandle(h);
         }
     }
 
@@ -381,7 +392,8 @@ public static class NonInvasiveDumper
                 if (job == IntPtr.Zero)
                     return Err("sandbox containment could not be established; the target was not resumed. Disable Sandbox explicitly to run without containment.");
             }
-            Native.ResumeThread(pi.hThread);   // the target now starts running; we already hold its PID to watch
+            if (!Native.TryResumeThread(pi.hThread, out int error))
+                return Err($"Could not resume the launched process (Win32 error {error}).");
             Log($"Launched pid {pi.dwProcessId}; watching from start.");
             return DumpWhenSettled((int)pi.dwProcessId, outputPath, suspend, preferredImageBase, opt, report, cancelled, snapshotPath);
         }

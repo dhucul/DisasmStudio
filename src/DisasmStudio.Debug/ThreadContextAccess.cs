@@ -11,6 +11,7 @@ public sealed class RegisterSet
 
     public void Add(string name, ulong v) { Items.Add((name, v)); _map[name] = v; }
     public ulong this[string name] => _map.TryGetValue(name, out var v) ? v : 0;
+    internal bool TryGetValue(string name, out ulong value) => _map.TryGetValue(name, out value);
     public ulong Ip => this[Is32 ? "eip" : "rip"];
     public ulong Sp => this[Is32 ? "esp" : "rsp"];
 }

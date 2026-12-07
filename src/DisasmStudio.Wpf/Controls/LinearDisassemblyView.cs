@@ -31,18 +31,20 @@ public sealed class LinearDisassemblyView : Grid
     private long[] _labelInstrLines = [];
     private ulong[] _labelVa = [];
 
-    // Collapsible section regions (editor-style folding): each section / the PE header that's present in the
-    // listing can collapse to a single header row via the [+]/[−] gutter marker. _hidden holds the hidden
-    // display-row ranges for the currently-collapsed regions; it's empty (identity mapping) until you collapse.
+    // Section folds and byte ranges share a display projection. Byte ranges start collapsed.
     private (ulong Va, long StartLine, long EndLine, string Name)[] _regions = [];
-    private HashSet<ulong> _collapsed = [];   // fold state (region-start VAs) of the image currently shown
+    private ListingDataRange[] _dataRanges = [];
+    private readonly Dictionary<ulong, ListingRangeEvidence> _rangeEvidence = [];
+    private LinearIndex? _foldIndex;
+    private HashSet<ulong> _collapsed = [];
+    private HashSet<ulong> _expandedData = [];
     // Remembered fold state per image, so swapping the shown result — e.g. the debugger following the IP into
     // another module and back — restores the folds of the image you return to instead of dropping them. LRU-bounded
     // (MaxRememberedFoldImages) so opening many files, or stepping through many modules, can't retain images forever.
-    private readonly Dictionary<IBinaryImage, HashSet<ulong>> _collapsedByImage = [];
+    private readonly Dictionary<IBinaryImage, (HashSet<ulong> Sections, HashSet<ulong> Data)> _foldsByImage = [];
     private readonly List<IBinaryImage> _collapseLru = [];   // least-recently-used first
     private const int MaxRememberedFoldImages = 8;
-    private (long Start, long End)[] _hidden = [];   // sorted, non-overlapping display-row ranges
+    private ListingRowVisibility _visibility = new([]);
 
     private long _topDisplay;       // first visible display line
     private long _caretInstr = -1;  // caret instruction index, or -1
@@ -62,6 +64,7 @@ public sealed class LinearDisassemblyView : Grid
     private static readonly Brush DimEdgeJump = FrozenDim(SyntaxTheme.EdgeJump, 0.4);
     private static Brush FrozenDim(Brush b, double opacity) { var c = b.Clone(); c.Opacity = opacity; c.Freeze(); return c; }
     private static readonly Pen SeparatorPen = FrozenPen(SyntaxTheme.Separator, 1);
+    private static readonly Pen DataRangePen = FrozenPen(SyntaxTheme.BlockBorder, 1);
     private static readonly Pen DimJumpPen = FrozenPen(DimEdgeJump, 0.6);
     private static readonly Pen TakenCorePen = FrozenPen(SyntaxTheme.EdgeTaken, 2.3);
     private static readonly Pen NotTakenCorePen = FrozenPen(Palette.RedBrush, 2.3);
@@ -87,6 +90,7 @@ public sealed class LinearDisassemblyView : Grid
     public event Action<ulong>? SelectionChanged;
     public event Action<ulong>? ShowXrefsRequested;
     public event Action<ulong>? OpenInGraphRequested;
+    public event Action<ulong>? OpenFunctionAssemblyRequested;
     public event Action<ulong>? OpenInDecompilerRequested;
     public event Action<ulong>? SaveAsmRequested;
     public event Action<ulong>? PatchRequested;
@@ -170,6 +174,7 @@ public sealed class LinearDisassemblyView : Grid
     {
         if (_result is null) return;
         InvalidateArrowCache();
+        _rangeEvidence.Clear();
         BuildLabelLines(_result);
         BuildRegions(_result);
         long count = _result.Linear.Count;
@@ -187,6 +192,7 @@ public sealed class LinearDisassemblyView : Grid
     public void SetResult(AnalysisResult? result, IInstructionDecoder? decoder)
     {
         InvalidateArrowCache();
+        _rangeEvidence.Clear();
         // Collapse state is per-image: on a same-image re-analysis (loading/unloading a section) keep the active
         // folds; when the image changes (a new file, or the debugger following the IP into another module) stash the
         // folds of the image we're leaving and restore whatever we last had for the one we're switching to — so a
@@ -195,9 +201,10 @@ public sealed class LinearDisassemblyView : Grid
         {
             // Recall the image we're switching to first (marks it most-recently-used) so stashing the one we're
             // leaving can't evict the very folds we're about to restore, then save the outgoing set.
-            var restored = result?.Image is { } entering ? RecallCollapse(entering) : [];
+            var restored = result?.Image is { } entering ? RecallCollapse(entering) : (Sections: [], Data: []);
             if (_result?.Image is { } leaving) RememberCollapse(leaving);
-            _collapsed = restored;
+            (_collapsed, _expandedData) = restored;
+            _foldIndex = null;
         }
         _dis?.Dispose();
         _dis = null;
@@ -205,7 +212,14 @@ public sealed class LinearDisassemblyView : Grid
         _caretInstr = -1;
         _selAnchor = -1;
         _topDisplay = 0;
-        if (result is null) { _labelInstrLines = []; _labelVa = []; }
+        if (result is null)
+        {
+            _labelInstrLines = [];
+            _labelVa = [];
+            _regions = [];
+            _dataRanges = [];
+            _visibility = new([]);
+        }
         else
         {
             _dis = NeutralDisasm.For(result.Image, result.Names, decoder);
@@ -222,21 +236,21 @@ public sealed class LinearDisassemblyView : Grid
     /// the image isn't shown again until <see cref="RecallCollapse"/> hands the same set back as the active one.</summary>
     private void RememberCollapse(IBinaryImage image)
     {
-        _collapsedByImage[image] = _collapsed;
+        _foldsByImage[image] = (_collapsed, _expandedData);
         _collapseLru.Remove(image);
         _collapseLru.Add(image);
         while (_collapseLru.Count > MaxRememberedFoldImages)
         {
-            _collapsedByImage.Remove(_collapseLru[0]);
+            _foldsByImage.Remove(_collapseLru[0]);
             _collapseLru.RemoveAt(0);
         }
     }
 
     /// <summary>The remembered fold state for <paramref name="image"/> (marking it most-recently-used), or a fresh
     /// empty set for an image we haven't shown before.</summary>
-    private HashSet<ulong> RecallCollapse(IBinaryImage image)
+    private (HashSet<ulong> Sections, HashSet<ulong> Data) RecallCollapse(IBinaryImage image)
     {
-        if (!_collapsedByImage.TryGetValue(image, out var folds)) return [];
+        if (!_foldsByImage.TryGetValue(image, out var folds)) return ([], []);
         _collapseLru.Remove(image);
         _collapseLru.Add(image);
         return folds;
@@ -249,10 +263,7 @@ public sealed class LinearDisassemblyView : Grid
         long line = _result.Linear.IndexOf(va);
         _caretInstr = line;
         _selAnchor = line;
-        // If the target sits inside a collapsed region, expand it so the jump is actually visible.
-        int rc = RegionContaining(line);
-        if (rc >= 0 && line > _regions[rc].StartLine && _collapsed.Contains(_regions[rc].Va))
-        { _collapsed.Remove(_regions[rc].Va); RebuildHidden(); ConfigureScroll(); }
+        RevealLine(line);
         long disp = DisplayIndexOfInstr(line);
         long vis = ToVisible(disp);
         if (vis < 0) vis = 0;   // defensive: target still hidden → top
@@ -289,28 +300,36 @@ public sealed class LinearDisassemblyView : Grid
     // ---- collapsible section regions ----
     private void BuildRegions(AnalysisResult result)
     {
-        var list = new List<(ulong, long, long, string)>();
+        if (ReferenceEquals(_foldIndex, result.Linear)) { RebuildHidden(); return; }
+        var regions = new List<(ulong, long, long, string)>();
+        var data = new List<ListingDataRange>();
+        var sections = new List<(ulong Start, ulong End, string Name, bool Executable)>();
         long n = result.Linear.Count;
 
-        void Add(ulong startVa, ulong endVa, string name)
-        {
-            if (n == 0) return;
-            long sl = result.Linear.IndexOf(startVa);
-            if (result.Linear.VaAt(sl) != startVa) return;             // section not present in the listing
-            long el = result.Linear.IndexOf(endVa);
-            if (el < n && result.Linear.VaAt(el) < endVa) el++;        // make end exclusive (first line at/after endVa)
-            el = Math.Min(el, n);
-            if (el > sl + 1) list.Add((startVa, sl, el, name));         // need ≥1 content line to be worth collapsing
-        }
-
-        if (result.Image.HeaderRegion is { FileSize: > 0 } h) Add(h.StartVa, h.StartVa + (ulong)h.FileSize, "HEADER");
+        if (result.Image.HeaderRegion is { FileSize: > 0 } h)
+            sections.Add((h.StartVa, h.StartVa + (ulong)h.FileSize, "HEADER", false));
         foreach (var s in result.Image.Sections)
             if (s.FileSize > 0)
-                Add(s.StartVa, s.StartVa + (s.VirtualSize > 0 ? Math.Min(s.VirtualSize, (ulong)s.FileSize) : (ulong)s.FileSize), s.Name);
+                sections.Add((s.StartVa, s.StartVa + (s.VirtualSize > 0 ? Math.Min(s.VirtualSize, (ulong)s.FileSize) : (ulong)s.FileSize),
+                    s.Name, s.IsExecutable));
 
-        list.Sort((a, b) => a.Item2.CompareTo(b.Item2));
-        _regions = list.ToArray();
-        _collapsed.RemoveWhere(va => !Array.Exists(_regions, r => r.Va == va));   // drop stale collapse state
+        sections.Sort(static (a, b) => a.Start.CompareTo(b.Start));
+        for (int i = 0; i < sections.Count && n > 0; i++)
+        {
+            var (startVa, endVa, name, executable) = sections[i];
+            if (i + 1 < sections.Count) endVa = Math.Min(endVa, sections[i + 1].Start);
+            long sl = result.Linear.IndexOf(startVa);
+            if (result.Linear.VaAt(sl) != startVa || endVa <= startVa) continue;
+            long el = result.Linear.IndexOf(endVa);
+            if (result.Linear.VaAt(el) < endVa) el++;
+            if (el > sl + 1) regions.Add((startVa, sl, el, name));
+            ListingDataRange.AddRanges(data, result.Linear, sl, el, endVa, executable);
+        }
+
+        _regions = regions.ToArray();
+        _dataRanges = data.ToArray();
+        _foldIndex = result.Linear;
+        _collapsed.RemoveWhere(va => !Array.Exists(_regions, r => r.Va == va));
         RebuildHidden();
     }
 
@@ -319,44 +338,30 @@ public sealed class LinearDisassemblyView : Grid
     private void RebuildHidden()
     {
         InvalidateArrowCache();
-        if (_collapsed.Count == 0) { _hidden = []; return; }
-        var ranges = new List<(long, long)>();
+        var ranges = new List<(long Start, long End)>();
         foreach (var (va, sl, el, _) in _regions)
+            if (_collapsed.Contains(va)) HideContents(sl, el);
+        foreach (var data in _dataRanges)
+            if (!_expandedData.Contains(data.StartVa)) HideContents(data.StartLine, data.EndLine);
+        _visibility = new(ranges);
+
+        void HideContents(long first, long end)
         {
-            if (!_collapsed.Contains(va)) continue;
-            long dStart = DisplayIndexOfInstr(sl) + 1;   // keep the header row at sl, hide everything after it
-            long dEnd = DisplayIndexOfInstr(el);
-            if (dEnd > dStart) ranges.Add((dStart, dEnd));
+            if (end > first + 1)
+                ranges.Add((DisplayIndexOfInstr(first) + 1, end + LabelsUpTo(end - 1)));
         }
-        ranges.Sort((a, b) => a.Item1.CompareTo(b.Item1));
-        _hidden = ranges.ToArray();
     }
 
-    private long HiddenTotal { get { long t = 0; foreach (var (s, e) in _hidden) t += e - s; return t; } }
+    private long HiddenTotal => _visibility.HiddenCount;
 
     /// <summary>Visible display rows (total display rows minus the rows hidden inside collapsed regions).</summary>
     private long VisibleCount => Math.Max(0, DisplayCount - HiddenTotal);
 
     /// <summary>Map a visible row index to the underlying display-row index (skips collapsed ranges).</summary>
-    private long ToDisplay(long visible)
-    {
-        long d = visible;
-        foreach (var (s, e) in _hidden) { if (s <= d) d += e - s; else break; }
-        return d;
-    }
+    private long ToDisplay(long visible) => _visibility.ToDisplay(visible);
 
     /// <summary>Map a display-row index to its visible index, or -1 if that row is hidden in a collapsed region.</summary>
-    private long ToVisible(long display)
-    {
-        long sub = 0;
-        foreach (var (s, e) in _hidden)
-        {
-            if (e <= display) sub += e - s;
-            else if (s <= display) return -1;   // inside a collapsed range
-            else break;
-        }
-        return display - sub;
-    }
+    private long ToVisible(long display) => _visibility.ToVisible(display);
 
     /// <summary>The collapsible region whose header (first) line is exactly <paramref name="instrLine"/>, or null.</summary>
     private int RegionStartAt(long instrLine)
@@ -373,20 +378,57 @@ public sealed class LinearDisassemblyView : Grid
         return -1;
     }
 
-    private void ToggleCollapse(ulong va)
+    private ListingDataRange? DataRangeAt(long line)
+    {
+        int lo = 0, hi = _dataRanges.Length;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) / 2;
+            var range = _dataRanges[mid];
+            if (line < range.StartLine) hi = mid;
+            else if (line >= range.EndLine) lo = mid + 1;
+            else return range;
+        }
+        return null;
+    }
+
+    private ListingRangeEvidence RangeEvidence(ListingDataRange range)
+    {
+        if (!_rangeEvidence.TryGetValue(range.StartVa, out var evidence))
+        {
+            evidence = ListingRangeEvidence.Read(_result!, _dis!, range);
+            _rangeEvidence.Add(range.StartVa, evidence);
+        }
+        return evidence;
+    }
+
+    private void RevealLine(long line)
+    {
+        int section = RegionContaining(line);
+        bool changed = section >= 0 && _collapsed.Remove(_regions[section].Va);
+        if (DataRangeAt(line) is { } data) changed |= _expandedData.Add(data.StartVa);
+        if (!changed) return;
+        RebuildHidden();
+        ConfigureScroll();
+    }
+
+    private void ToggleCollapse(ulong va, bool data = false)
     {
         // Anchor the content currently at the top so the viewport doesn't jump when a region above it
         // collapses/expands (the visible-row index would otherwise point at different content).
         long topLine = _result is not null ? ContentAt(ToDisplay(_topDisplay)).InstrLine : 0;
 
-        if (!_collapsed.Add(va)) _collapsed.Remove(va);
+        var folds = data ? _expandedData : _collapsed;
+        if (!folds.Add(va)) folds.Remove(va);
         RebuildHidden();
 
-        long anchorVis = ToVisible(DisplayIndexOfInstr(topLine));
-        if (anchorVis < 0)   // the anchor line is now hidden → use its region's header
+        long anchorVis = _visibility.ToVisible(DisplayIndexOfInstr(topLine), usePreviousIfHidden: true);
+        if (_caretInstr >= 0 && ToVisible(DisplayIndexOfInstr(_caretInstr)) < 0)
         {
-            int rc = RegionContaining(topLine);
-            anchorVis = rc >= 0 ? ToVisible(DisplayIndexOfInstr(_regions[rc].StartLine)) : 0;
+            long caretVis = _visibility.ToVisible(DisplayIndexOfInstr(_caretInstr), usePreviousIfHidden: true);
+            _caretInstr = ContentAt(ToDisplay(Math.Max(0, caretVis))).InstrLine;
+            _selAnchor = _caretInstr;
+            SelectionChanged?.Invoke(_result!.Linear.VaAt(_caretInstr));
         }
         _topDisplay = Math.Clamp(Math.Max(0, anchorVis), 0, Math.Max(0, VisibleCount - VisibleRows));
         ConfigureScroll();
@@ -466,6 +508,7 @@ public sealed class LinearDisassemblyView : Grid
     private double DisasmX => BytesX + _disasmGapChars * _charWidth;
 
     private bool NearDivider(double x) => Math.Abs(x - DisasmX) <= 5;
+    private double DataMarkerX => 1.65 * _charWidth;
 
     /// <summary>How many opcode bytes fit in the bytes column at the current divider width.</summary>
     private int BytesColMax() => Math.Max(1, (int)((DisasmX - BytesX - _charWidth) / (3 * _charWidth)));
@@ -486,6 +529,22 @@ public sealed class LinearDisassemblyView : Grid
         SelectionChanged?.Invoke(_result.Linear.VaAt(_caretInstr));
     }
 
+    private void MoveCaretByVisibleRows(long delta, bool extend)
+    {
+        if (VisibleCount == 0) return;
+        long from = _caretInstr < 0 ? -1 : _visibility.ToVisible(DisplayIndexOfInstr(_caretInstr), usePreviousIfHidden: true);
+        long next = delta switch
+        {
+            long.MinValue => 0,
+            long.MaxValue => VisibleCount - 1,
+            _ => Math.Clamp(from + delta, 0, VisibleCount - 1),
+        };
+        long line = ContentAt(ToDisplay(next)).InstrLine;
+        if (delta < 0 && line == _caretInstr && next > 0)
+            line = ContentAt(ToDisplay(next - 1)).InstrLine;
+        MoveCaret(line, extend);
+    }
+
     /// <summary>Selected instruction-line range [Lo, Hi], or (-1,-1) when nothing is selected.</summary>
     private (long Lo, long Hi) SelRange()
     {
@@ -499,10 +558,7 @@ public sealed class LinearDisassemblyView : Grid
         long caretVis = ToVisible(DisplayIndexOfInstr(_caretInstr));
         if (caretVis < 0)
         {
-            // Keyboard nav moved the caret into a collapsed region — expand it so the caret stays visible
-            // (otherwise the selection would silently traverse hidden lines).
-            int rc = RegionContaining(_caretInstr);
-            if (rc >= 0 && _collapsed.Remove(_regions[rc].Va)) { RebuildHidden(); ConfigureScroll(); }
+            RevealLine(_caretInstr);
             caretVis = ToVisible(DisplayIndexOfInstr(_caretInstr));
             if (caretVis < 0) return;
         }
@@ -565,23 +621,46 @@ public sealed class LinearDisassemblyView : Grid
     }
 
     // ---- hit testing ----
-    private void OnClick(Point p, bool extend = false)
+    private bool OnClick(Point p, bool extend = false)
     {
-        if (_result is null) return;
+        if (_result is null || VisibleCount == 0) return false;
         long display = ToDisplay(Math.Clamp(_topDisplay + (long)(p.Y / _rowHeight), 0, Math.Max(0, VisibleCount - 1)));
         var (isLabel, instrLine) = ContentAt(display);
 
-        // Click on the [+]/[−] gutter marker of a section header row → collapse/expand instead of selecting.
         if (!extend && !isLabel && p.X <= GutterW)
         {
             int ri = RegionStartAt(instrLine);
-            if (ri >= 0) { ToggleCollapse(_regions[ri].Va); return; }
+            if (ri >= 0 && (p.X < DataMarkerX || _collapsed.Contains(_regions[ri].Va)))
+            {
+                ToggleCollapse(_regions[ri].Va);
+                return true;
+            }
+            if (DataRangeAt(instrLine) is { } data && data.StartLine == instrLine)
+            {
+                ToggleCollapse(data.StartVa, data: true);
+                return true;
+            }
+            if (ri >= 0) { ToggleCollapse(_regions[ri].Va); return true; }
         }
 
         _caretInstr = instrLine;
         if (!extend || _selAnchor < 0) _selAnchor = instrLine;   // shift-click extends; plain click collapses
         _surface.InvalidateVisual();
         SelectionChanged?.Invoke(_result.Linear.VaAt(instrLine));
+        return false;
+    }
+
+    private bool ExpandFoldAtCaret()
+    {
+        int section = RegionStartAt(_caretInstr);
+        if (section >= 0 && _collapsed.Contains(_regions[section].Va))
+        {
+            ToggleCollapse(_regions[section].Va);
+            return true;
+        }
+        if (DataRangeAt(_caretInstr) is not { } data || _expandedData.Contains(data.StartVa)) return false;
+        ToggleCollapse(data.StartVa, data: true);
+        return true;
     }
 
     /// <summary>True if <paramref name="p"/> falls in the left gutter margin on a decoded instruction line — the breakpoint
@@ -594,8 +673,7 @@ public sealed class LinearDisassemblyView : Grid
         if (_result is null || _dis is null || p.X > GutterW) return false;
         long display = ToDisplay(Math.Clamp(_topDisplay + (long)(p.Y / _rowHeight), 0, Math.Max(0, VisibleCount - 1)));
         var (isLabel, line) = ContentAt(display);
-        if (isLabel || RegionStartAt(line) >= 0 || line < 0 || line >= _result.Linear.Count
-            || _result.Linear.IsDataAt(line)) return false;
+        if (isLabel || RegionStartAt(line) >= 0 || !_result.Linear.IsReachableCodeAt(line)) return false;
         instrLine = line;
         return true;
     }
@@ -647,11 +725,10 @@ public sealed class LinearDisassemblyView : Grid
         string addr = va.ToString("X" + _addrDigits);
         if (_result.Linear.IsDataAt(line))
         {
-            long rawLen = line + 1 < _result.Linear.Count ? (long)(_result.Linear.VaAt(line + 1) - va) : 1;
-            var bytes = _result.Image.ReadBytesAtVa(va, (int)Math.Clamp(rawLen, 1, 256));
-            var (d, v, _) = ClassifyData(va, bytes);
+            var (bytes, kind) = ReadDataLine(line, va);
+            var (d, v, _) = ClassifyData(bytes, kind);
             string dataText = $"{addr}  {Hex(bytes)}  {d}{v}";
-            if (_result.Comments.TryGetValue(va, out var dcm)) dataText += "   ; " + dcm;
+            if (DataComment(va, kind) is string dataComment) dataText += "   ; " + dataComment;
             return dataText;
         }
         if (!_dis!.TryDecode(va, out var instr)) return $"{addr}  ??";
@@ -691,18 +768,49 @@ public sealed class LinearDisassemblyView : Grid
                 continue;
             }
 
-            // Collapsible section header row: draw the [+]/[−] gutter marker, and when collapsed render a
-            // one-line summary in place of the section's content.
+            // The left marker folds the section. The right marker folds its byte range.
             int ri = RegionStartAt(instrLine);
             if (ri >= 0)
             {
                 bool collapsed = _collapsed.Contains(_regions[ri].Va);
-                Draw(dc, collapsed ? "[+]" : "[-]", 2, y, SyntaxTheme.Comment, dpi);
+                Draw(dc, collapsed ? "+" : "−", 2, y, SyntaxTheme.Comment, dpi);
                 if (collapsed)
                 {
                     long hiddenLines = _regions[ri].EndLine - _regions[ri].StartLine - 1;
                     Draw(dc, $"{va.ToString("X" + _addrDigits)}  ", AddrX, y, SyntaxTheme.Address, dpi);
-                    Draw(dc, $"{_regions[ri].Name}  —  {hiddenLines:N0} lines collapsed (click [+])", DisasmX, y, SyntaxTheme.Comment, dpi);
+                    Draw(dc, $"{_regions[ri].Name}  —  {hiddenLines:N0} lines collapsed", BytesX, y, SyntaxTheme.Comment, dpi);
+                    continue;
+                }
+            }
+
+            if (!_result.Linear.IsReachableCodeAt(instrLine) && DataRangeAt(instrLine) is { } data)
+            {
+                bool collapsed = !_expandedData.Contains(data.StartVa);
+                bool first = instrLine == data.StartLine;
+                bool last = collapsed || instrLine == data.EndLine - 1;
+                DrawDataRangeFrame(dc, y, width, first, last,
+                    collapsed && instrLine >= selLo && instrLine <= selHi);
+                if (first) Draw(dc, collapsed ? "+" : "−", DataMarkerX, y, SyntaxTheme.Symbol, dpi);
+                if (collapsed)
+                {
+                    Draw(dc, data.StartVa.ToString("X" + _addrDigits), AddrX, y, SyntaxTheme.Address, dpi);
+                    string end = (data.EndVa - 1).ToString("X" + _addrDigits);
+                    double x = Draw(dc, $"{data.Label}  ·  {data.EndVa - data.StartVa:N0} bytes  ·  end {end}",
+                        BytesX, y, SyntaxTheme.Text, dpi);
+                    var evidence = RangeEvidence(data);
+                    if (evidence.References.Count > 0)
+                    {
+                        var reference = evidence.References[0];
+                        string label = reference.Label switch
+                        {
+                            "Relocated pointer" => "Pointer",
+                            "Resolved jump-table reference" => "Switch xref",
+                            _ => reference.Label,
+                        };
+                        x = Draw(dc, $"  ·  {label} {reference.Address.ToString("X" + _addrDigits)}", x, y, SyntaxTheme.Symbol, dpi);
+                    }
+                    if (evidence.Previous is { } previous)
+                        Draw(dc, $"  ·  {previous.Label} {previous.Address.ToString("X" + _addrDigits)}", x, y, SyntaxTheme.Comment, dpi);
                     continue;
                 }
             }
@@ -730,6 +838,21 @@ public sealed class LinearDisassemblyView : Grid
         // Draggable column divider between the bytes and disassembly columns.
         double dx = Math.Round(DisasmX) - 2.5;
         dc.DrawLine(SeparatorPen, new Point(dx, 0), new Point(dx, height));
+    }
+
+    private void DrawDataRangeFrame(DrawingContext dc, double y, double width, bool first, bool last, bool selected)
+    {
+        double left = Math.Round(GutterW) + 0.5;
+        double right = Math.Round(width) - 2.5;
+        if (right <= left) return;
+        double top = y + 0.5;
+        double bottom = y + _rowHeight - 0.5;
+        dc.DrawRectangle(selected ? SyntaxTheme.Selection : SyntaxTheme.BlockBg, null,
+            new Rect(left, y, right - left, _rowHeight));
+        dc.DrawLine(DataRangePen, new Point(left, top), new Point(left, bottom));
+        dc.DrawLine(DataRangePen, new Point(right, top), new Point(right, bottom));
+        if (first) dc.DrawLine(DataRangePen, new Point(left, top), new Point(right, top));
+        if (last) dc.DrawLine(DataRangePen, new Point(left, bottom), new Point(right, bottom));
     }
 
     private void DrawLabel(DrawingContext dc, ulong va, double y, double width, double dpi)
@@ -781,9 +904,7 @@ public sealed class LinearDisassemblyView : Grid
     {
         Draw(dc, va.ToString("X" + _addrDigits), AddrX, y, SyntaxTheme.Address, dpi);
 
-        long rawLen = line + 1 < _result!.Linear.Count ? (long)(_result.Linear.VaAt(line + 1) - va) : 1;
-        int len = (int)Math.Clamp(rawLen, 1, 256);
-        var bytes = _result.Image.ReadBytesAtVa(va, len);
+        var (bytes, kind) = ReadDataLine(line, va);
         if (bytes.Length == 0) { Draw(dc, "??", DisasmX, y, SyntaxTheme.Comment, dpi); return; }
 
         int maxBytes = BytesColMax();
@@ -792,26 +913,50 @@ public sealed class LinearDisassemblyView : Grid
         if (bytes.Length > maxBytes) hexCol.Append('+');
         Draw(dc, hexCol.ToString(), BytesX, y, SyntaxTheme.Bytes, dpi);
 
-        var (directive, value, valueBrush) = ClassifyData(va, bytes);
+        var (directive, value, valueBrush) = ClassifyData(bytes, kind);
         double x = Draw(dc, directive, DisasmX, y, SyntaxTheme.Keyword, dpi);
         x = Draw(dc, value, x, y, valueBrush, dpi);
 
         // Inline comment (PE header field name, section banner, referenced string, …).
-        if (_result.Comments.TryGetValue(va, out var comment))
+        if (DataComment(va, kind) is string comment)
             Draw(dc, "   ; " + comment, x + _charWidth, y, SyntaxTheme.Comment, dpi);
     }
 
-    /// <summary>Decide how a data run renders: int3 padding / db "string" / a sized scalar dw|dd|dq
-    /// (pointers named if known) / a db byte row.</summary>
-    private (string Directive, string Value, Brush Brush) ClassifyData(ulong va, byte[] bytes)
+    private string? DataComment(ulong va, LinearLineKind kind) =>
+        _result!.Comments.GetValueOrDefault(va) ??
+        (kind == LinearLineKind.ObservedData ? "Observed in a runtime memory operand" : LinearIndex.PaddingComment(kind));
+
+    private (byte[] Bytes, LinearLineKind Kind) ReadDataLine(long line, ulong va)
     {
-        if (Array.TrueForAll(bytes, b => b == 0xCC))   // int3 alignment padding
-            return ("int3", bytes.Length > 1 ? $"  × {bytes.Length}" : "", SyntaxTheme.Comment);
+        var index = _result!.Linear;
+        var kind = index.KindAt(line);
+        long len = kind switch
+        {
+            LinearLineKind.PointerData => _result.Image.Bitness / 8,
+            LinearLineKind.SwitchSelectorData => index.SwitchSelectorLengthAt(line),
+            LinearLineKind.ObservedData => index.ObservedDataLengthAt(line),
+            LinearLineKind.DispatchOperandData => sizeof(uint),
+            LinearLineKind.AlignmentPadding or LinearLineKind.HandlerEntryPadding => index.PaddingLengthAt(line),
+            _ => line + 1 < index.Count ? (long)(index.VaAt(line + 1) - va) : 1,
+        };
+        return (_result.Image.ReadBytesAtVa(va, (int)Math.Clamp(len, 1, 256)), kind);
+    }
+
+    /// <summary>Decide how a data run renders: padding bytes / db "string" / a sized scalar dw|dd|dq
+    /// (pointers named if known) / a db byte row.</summary>
+    private (string Directive, string Value, Brush Brush) ClassifyData(byte[] bytes, LinearLineKind kind)
+    {
+        if (kind == LinearLineKind.DispatchOperandData && bytes.Length == sizeof(uint))
+            return ("dd ", $"0x{BitConverter.ToUInt32(bytes):X8}", SyntaxTheme.Number);
+        if (kind != LinearLineKind.PointerData && bytes.Length > 0 && Array.TrueForAll(bytes, b => b == 0xCC))
+            return ("db ", bytes.Length == 1 ? "0xCC" : $"{bytes.Length} dup(0xCC)", SyntaxTheme.Bytes);
+        if (kind is LinearLineKind.AlignmentPadding or LinearLineKind.HandlerEntryPadding or LinearLineKind.SwitchSelectorData)
+            return ("db ", string.Join(", ", bytes.Select(b => $"0x{b:X2}")), SyntaxTheme.Bytes);
 
         // ARM firmware is full of numeric tables whose bytes fall in the printable range; requiring a run
         // longer than a word keeps a lone printable dword rendering as dd instead of a spurious 4-char string.
         int minStr = _result!.Image.IsArm ? 5 : 3;
-        if (TryFormatString(bytes, minStr, out string str)) return ("db ", str, SyntaxTheme.Symbol);
+        if (kind != LinearLineKind.PointerData && TryFormatString(bytes, minStr, out string str)) return ("db ", str, SyntaxTheme.Symbol);
 
         // A 1/2/4/8-byte run renders as a sized scalar; 4/8-byte values that point into the image are named.
         switch (bytes.Length)
@@ -1015,10 +1160,18 @@ public sealed class LinearDisassemblyView : Grid
         copy.Click += (_, _) => CopySelection();
         var selectAll = new MenuItem { Header = "Select all", InputGestureText = "Ctrl+A" };
         selectAll.Click += (_, _) => SelectAll();
+        var foldData = new MenuItem();
+        foldData.Click += (_, _) =>
+        {
+            if (DataRangeAt(_caretInstr) is { } data) ToggleCollapse(data.StartVa, data: true);
+        };
+        var rangeEvidence = new MenuItem { Header = "Go to range evidence" };
         var xref = new MenuItem { Header = "Show xrefs to this address" };
         xref.Click += (_, _) => { if (HasCaretAddress) ShowXrefsRequested?.Invoke(CaretVa); };
         var graph = new MenuItem { Header = "Open function in graph" };
         graph.Click += (_, _) => { if (HasCaretAddress) OpenInGraphRequested?.Invoke(CaretVa); };
+        var functionAssembly = new MenuItem { Header = "Open function assembly" };
+        functionAssembly.Click += (_, _) => { if (HasCaretAddress) OpenFunctionAssemblyRequested?.Invoke(CaretVa); };
         var callGraph = new MenuItem { Header = "Show in call graph" };
         callGraph.Click += (_, _) => { if (HasCaretAddress) ShowInCallGraphRequested?.Invoke(CaretVa); };
         var createFn = new MenuItem { Header = "Create function here", InputGestureText = "C" };
@@ -1053,6 +1206,20 @@ public sealed class LinearDisassemblyView : Grid
         // there's nothing to follow, and enable "Edit breakpoint…" only when a breakpoint exists at the caret.
         menu.Opened += (_, _) =>
         {
+            var data = DataRangeAt(_caretInstr);
+            foldData.Visibility = data is { } candidate && !_collapsed.Contains(candidate.StartVa)
+                ? Visibility.Visible : Visibility.Collapsed;
+            foldData.Header = data is { } range && _expandedData.Contains(range.StartVa)
+                ? "Collapse byte range" : "Expand byte range";
+            rangeEvidence.Items.Clear();
+            if (data is { } shown && _dis is not null)
+            {
+                var evidence = RangeEvidence(shown);
+                if (evidence.Previous is { } previous) AddEvidence(previous);
+                foreach (var reference in evidence.References) AddEvidence(reference);
+            }
+            rangeEvidence.Visibility = rangeEvidence.Items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            functionAssembly.IsEnabled = HasCaretAddress && _result!.Linear.IsReachableCodeAt(_caretInstr);
             ulong? t = CaretFollowTarget();
             follow.IsEnabled = t is not null;
             follow.Header = t is ulong tt ? $"Follow target → {NameOrAddr(tt)}" : "Follow target";
@@ -1074,9 +1241,12 @@ public sealed class LinearDisassemblyView : Grid
         captureFn.Click += (_, _) => { if (HasCaretAddress) CaptureFunctionRequested?.Invoke(CaretVa); };
         menu.Items.Add(copy);
         menu.Items.Add(selectAll);
+        menu.Items.Add(foldData);
+        menu.Items.Add(rangeEvidence);
         menu.Items.Add(new Separator());
         menu.Items.Add(follow);
         menu.Items.Add(xref);
+        menu.Items.Add(functionAssembly);
         menu.Items.Add(graph);
         menu.Items.Add(callGraph);
         menu.Items.Add(createFn);
@@ -1097,6 +1267,13 @@ public sealed class LinearDisassemblyView : Grid
         menu.Items.Add(captureFn);
         menu.Items.Add(patch);
         _surface.ContextMenu = menu;
+
+        void AddEvidence(ListingEvidenceLink link)
+        {
+            var item = new MenuItem { Header = $"{link.Label}  {link.Address.ToString("X" + _addrDigits)}" };
+            item.Click += (_, _) => NavigateRequested?.Invoke(link.Address);
+            rangeEvidence.Items.Add(item);
+        }
     }
 
     private sealed class Surface : FrameworkElement
@@ -1129,9 +1306,12 @@ public sealed class LinearDisassemblyView : Grid
                 e.Handled = true;
                 return;
             }
-            _owner.OnClick(p, extend: (Keyboard.Modifiers & ModifierKeys.Shift) != 0);
-            if (e.ClickCount == 2) _owner.FollowCaret();
-            else { _owner._dragging = true; CaptureMouse(); }
+            bool folded = _owner.OnClick(p, extend: (Keyboard.Modifiers & ModifierKeys.Shift) != 0);
+            if (!folded && e.ClickCount == 2)
+            {
+                if (!_owner.ExpandFoldAtCaret()) _owner.FollowCaret();
+            }
+            else if (!folded) { _owner._dragging = true; CaptureMouse(); }
             e.Handled = true;
         }
 
@@ -1168,13 +1348,13 @@ public sealed class LinearDisassemblyView : Grid
             bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
             switch (e.Key)
             {
-                case Key.Down: _owner.MoveCaret(_owner._caretInstr + 1, ext); break;
-                case Key.Up: _owner.MoveCaret(_owner._caretInstr - 1, ext); break;
-                case Key.PageDown: _owner.MoveCaret(_owner._caretInstr + _owner.VisibleRows, ext); break;
-                case Key.PageUp: _owner.MoveCaret(_owner._caretInstr - _owner.VisibleRows, ext); break;
-                case Key.Home: _owner.MoveCaret(0, ext); break;
-                case Key.End: _owner.MoveCaret(_owner._result.Linear.Count - 1, ext); break;
-                case Key.Enter: _owner.FollowCaret(); break;
+                case Key.Down: _owner.MoveCaretByVisibleRows(1, ext); break;
+                case Key.Up: _owner.MoveCaretByVisibleRows(-1, ext); break;
+                case Key.PageDown: _owner.MoveCaretByVisibleRows(_owner.VisibleRows, ext); break;
+                case Key.PageUp: _owner.MoveCaretByVisibleRows(-_owner.VisibleRows, ext); break;
+                case Key.Home: _owner.MoveCaretByVisibleRows(long.MinValue, ext); break;
+                case Key.End: _owner.MoveCaretByVisibleRows(long.MaxValue, ext); break;
+                case Key.Enter: if (!_owner.ExpandFoldAtCaret()) _owner.FollowCaret(); break;
                 case Key.C when ctrl: _owner.CopySelection(); break;
                 case Key.C when !ctrl: if (_owner.HasCaretAddress) _owner.CreateFunctionRequested?.Invoke(_owner.CaretVa); break;
                 case Key.A when ctrl: _owner.SelectAll(); break;

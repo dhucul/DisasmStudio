@@ -151,7 +151,11 @@ public static class UnpackVerifier
                     return (false, false, false, 0);
                 }
             }
-            Native.ResumeThread(pi.hThread);
+            if (!Native.TryResumeThread(pi.hThread, out int error))
+            {
+                report?.Invoke($"Could not resume the launched process (Win32 error {error}).");
+                return (false, false, false, 0);
+            }
 
             uint code = STILL_ACTIVE;
             long deadline = Environment.TickCount64 + waitMs;

@@ -27,11 +27,11 @@ public static class Headless
 
     public static int Run(string[] args, bool hasConsole)
     {
-        // Make Console.Out flow to the attached parent console (a WinExe has no console by default).
-        if (hasConsole) { try { Console.SetOut(new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true }); } catch { } }
+        using var attached = hasConsole ? OpenAttachedOutput() : null;
+        var stdout = (TextWriter?)attached ?? Console.Out;
 
         string verb = args.Length > 0 ? args[0].ToLowerInvariant() : "help";
-        if (verb is "help" or "--help" or "-h") { Usage(Console.Out); return 0; }
+        if (verb is "help" or "--help" or "-h") { Usage(stdout); return 0; }
 
         Opts opt;
         try { opt = Opts.Parse(args[1..]); }
@@ -62,11 +62,17 @@ public static class Headless
 
             if (opt.Out is null)
             {
-                try { return Execute(Console.Out); }
+                try { return Execute(stdout); }
                 catch (Exception ex) { Console.Error.WriteLine($"'{verb}' failed: {ex.Message}"); return 2; }
             }
 
-            string output = Path.GetFullPath(opt.Out);
+            string output;
+            try { output = Path.GetFullPath(opt.Out); }
+            catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+            {
+                Console.Error.WriteLine("invalid output path: " + ex.Message);
+                return 2;
+            }
             if (string.Equals(output, Path.GetFullPath(opt.Input), StringComparison.OrdinalIgnoreCase))
             {
                 Console.Error.WriteLine("output path must not overwrite the input binary.");
@@ -100,12 +106,18 @@ public static class Headless
         finally { (image as IDisposable)?.Dispose(); }
     }
 
+    private static StreamWriter? OpenAttachedOutput()
+    {
+        try { return new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true }; }
+        catch (IOException) { return null; }
+    }
+
     // ---- verbs ----
 
     private static int Analyze(TextWriter w, AnalysisResult r, Opts opt)
     {
         var img = r.Image;
-        int cap = opt.Limit > 0 ? opt.Limit : int.MaxValue;
+        int cap = opt.Limit;
         var funcs = r.Functions.OrderBy(f => f.Va).Take(cap)
             .Select(f => new
             {
@@ -191,18 +203,27 @@ public static class Headless
             return 2;
         }
         ulong root = g.ContainingFunction(requested) ?? requested;
-        int depth = opt.Depth > 0 ? opt.Depth : 8;
         w.WriteLine($"{(callers ? "callers" : "callees")} of {NameFor(r, root)} ({g.EdgeCount:N0} edges)");
-        PrintTree(w, r, g, root, callers, depth, 0, []);
+        PrintTree(w, r, g, root, callers, opt.Depth);
         return 0;
     }
 
-    private static void PrintTree(TextWriter w, AnalysisResult r, CallGraph g, ulong va, bool callers, int maxDepth, int depth, HashSet<ulong> path)
+    private static void PrintTree(TextWriter w, AnalysisResult r, CallGraph graph, ulong root, bool callers, int maxDepth)
     {
-        w.WriteLine(new string(' ', depth * 2) + (depth == 0 ? "" : "→ ") + NameFor(r, va) + (path.Contains(va) ? "  ↺" : ""));
-        if (depth >= maxDepth || !path.Add(va)) return;
-        foreach (var c in callers ? g.Callers(va) : g.Callees(va)) PrintTree(w, r, g, c, callers, maxDepth, depth + 1, path);
-        path.Remove(va);
+        var path = new HashSet<ulong>();
+        var pending = new Stack<(ulong Va, int Depth, bool Leaving)>();
+        pending.Push((root, 0, false));
+        while (pending.TryPop(out var node))
+        {
+            if (node.Leaving) { path.Remove(node.Va); continue; }
+            bool cycle = path.Contains(node.Va);
+            w.WriteLine(new string(' ', node.Depth * 2) + (node.Depth == 0 ? "" : "→ ") + NameFor(r, node.Va) + (cycle ? "  ↺" : ""));
+            if (cycle || node.Depth == maxDepth) continue;
+            path.Add(node.Va);
+            pending.Push((node.Va, node.Depth, true));
+            var children = callers ? graph.Callers(node.Va) : graph.Callees(node.Va);
+            foreach (var child in children.Reverse()) pending.Push((child, node.Depth + 1, false));
+        }
     }
 
     private static int SigGen(TextWriter w, AnalysisResult r, Opts opt)
@@ -229,7 +250,7 @@ public static class Headless
                 status = er.Status.ToString(),
                 steps = er.Steps,
                 values = er.Values.Values.OrderBy(v => v.Va).Select(v => new { va = Hex(v.Va), reg = v.Reg, value = Hex((ulong)v.Value), width = v.Width }),
-                branches = er.Branches.DistinctBy(b => b.Va).OrderBy(b => b.Va).Select(b => new { va = Hex(b.Va), alwaysTaken = b.Taken }),
+                branches = er.ObservedBranches.Select(b => new { va = Hex(b.Va), observedTaken = b.Taken, observedFallthrough = b.FellThrough, alwaysTaken = b.Taken && b.FellThrough ? (bool?)null : b.Taken }),
                 decrypted = runs.Select(run => new { start = Hex(run.Start), bytes = Convert.ToHexString(run.Bytes), ascii = Ascii(run.Bytes) }),
             };
             w.WriteLine(JsonSerializer.Serialize(obj, new JsonSerializerOptions { WriteIndented = true }));
@@ -238,8 +259,8 @@ public static class Headless
         w.WriteLine($"emulate {fn.Name} @ {Hex(fn.Va)} — {er.Status}, {er.Steps:N0} steps");
         w.WriteLine($"\n[resolved values] ({er.Values.Count})");
         foreach (var v in er.Values.Values.OrderBy(v => v.Va)) w.WriteLine($"  {Hex(v.Va)}  {v.Reg} = 0x{(ulong)v.Value:X}");
-        w.WriteLine($"\n[folded branches] ({er.Branches.DistinctBy(b => b.Va).Count()})");
-        foreach (var b in er.Branches.DistinctBy(b => b.Va).OrderBy(b => b.Va)) w.WriteLine($"  {Hex(b.Va)}  {(b.Taken ? "always taken" : "never taken")}");
+        w.WriteLine($"\n[observed branches] ({er.ObservedBranches.Count()})");
+        foreach (var b in er.ObservedBranches) w.WriteLine($"  {Hex(b.Va)}  {b.Description}");
         w.WriteLine($"\n[decrypted bytes] ({er.MemoryWrites.Count})");
         foreach (var run in runs) w.WriteLine($"  {Hex(run.Start)}  [{run.Bytes.Length} B]  \"{Ascii(run.Bytes)}\"\n    {Convert.ToHexString(run.Bytes)}");
         return 0;
@@ -276,7 +297,8 @@ public static class Headless
         "thumb" => Architecture.Thumb,
         "arm64" or "aarch64" => Architecture.Arm64,
         "8051" or "mcs51" => Architecture.I8051,
-        _ => Architecture.X64,
+        "x64" or "amd64" or "x86-64" => Architecture.X64,
+        _ => throw new ArgumentException($"Unsupported architecture: {a}"),
     };
 
     /// <summary>The function starting at <paramref name="va"/>, else the one that contains it.</summary>
@@ -345,7 +367,7 @@ public static class Headless
         public string? Sections;
         public string? Arch;
         public ulong? Base, Entry, Func;
-        public int Limit, Depth;
+        public int Limit = int.MaxValue, Depth = 8;
         public bool Json, Verbose;
         private readonly HashSet<string> _flags = new(StringComparer.OrdinalIgnoreCase);
 
@@ -357,7 +379,12 @@ public static class Headless
             for (int i = 0; i < args.Length; i++)
             {
                 string a = args[i];
-                if (!a.StartsWith('-')) { o.Input ??= a; continue; }
+                if (!a.StartsWith('-'))
+                {
+                    if (o.Input is not null) throw new ArgumentException($"Unexpected extra input: {a}");
+                    o.Input = a;
+                    continue;
+                }
                 string key = a.TrimStart('-').ToLowerInvariant();
                 string Next() => i + 1 < args.Length && !args[i + 1].StartsWith('-')
                     ? args[++i]
@@ -374,7 +401,9 @@ public static class Headless
                     case "depth": o.Depth = int.TryParse(Next(), out var d) && d >= 0 ? d : throw new ArgumentException("--depth requires a non-negative integer."); break;
                     case "json": o.Json = true; o._flags.Add("json"); break;
                     case "verbose": o.Verbose = true; break;
-                    default: o._flags.Add(key); break;
+                    case "raw" or "header" or "all-sections" or "functions" or "strings" or "imports" or "exports" or "compilable" or "callers":
+                        o._flags.Add(key); break;
+                    default: throw new ArgumentException($"Unknown option: {a}");
                 }
             }
             return o;

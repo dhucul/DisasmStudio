@@ -1,7 +1,7 @@
 using System.Text;
 using DisasmStudio.Core.Disasm;
 using DisasmStudio.Core.Formats;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.Analysis;
 
@@ -52,9 +52,9 @@ public static class ApiAnnotator
         IReadOnlyList<ApiParam> ps, IReadOnlyDictionary<ulong, string> names, IReadOnlyDictionary<ulong, FoundString> stringByVa)
     {
         var res = new string?[ps.Count];
-        if (ps.Count == 0) return res;
+        if (ps.Count == 0 || image.Arch is not (Architecture.X86 or Architecture.X64)) return res;
         long idx = linear.IndexOf(callVa);
-        if (linear.VaAt(idx) != callVa) return res;
+        if (!linear.IsReachableCodeAt(idx) || linear.VaAt(idx) != callVa) return res;
 
         return image.Bitness == 64
             ? ResolveX64(image, linear, dis, idx, ps, names, stringByVa, res)
@@ -69,28 +69,38 @@ public static class ApiAnnotator
         int count = ps.Count;
         var done = new bool[count];
         int doneCount = 0;
+        bool scanStack = count > 4;
         for (long k = idx - 1; k >= 0 && idx - k <= 28 && doneCount < count; k--)
         {
-            if (!dis.TryDecodeAt(linear.VaAt(k), out var ins)) break;
-            if (StopsScan(ins)) break;
-
-            if (ins.Op0Kind == OpKind.Register)
+            if (!TryPredecessor(linear, dis, k, out var ins)) break;
+            foreach (var written in ins.GetWrittenRegisters())
             {
-                int ai = ArgReg(ins.Op0Register);
+                var full = written.GetFullRegister();
+                if (full == Register.RSP) scanStack = false;
+                int ai = ArgReg(full);
                 if (ai < 0 || ai >= count || done[ai]) continue;
-                res[ai] = DescribeWrite(image, ins, names, stringByVa, FlagDecoder.For(ps[ai].Decode));
+                if (ins.Op0Kind == OpKind.Register && ins.Op0Register.GetFullRegister() == full
+                    && ins.Op0Register.GetSize() >= 4)
+                    res[ai] = DescribeWrite(image, ins, names, stringByVa, FlagDecoder.For(ps[ai].Decode));
                 done[ai] = true;
                 doneCount++;
             }
-            else if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Memory
-                     && ins.MemoryBase == Register.RSP && ins.MemoryIndex == Register.None && IsImm(ins.Op1Kind))
+
+            if (!scanStack || ins.MemoryBase.GetFullRegister() != Register.RSP || !WritesMemory(ins)) continue;
+            if (ins.MemoryIndex != Register.None || ins.MemoryBase != Register.RSP || ins.MemorySize.Bytes == 0)
             {
-                // mov [rsp+0x20 + 8*(i-4)], imm — a stack-passed argument set to a constant.
-                long off = (long)ins.MemoryDisplacement64;
-                if (off < 0x20 || (off - 0x20) % 8 != 0) continue;
-                int ai = 4 + (int)((off - 0x20) / 8);
-                if (ai >= count || done[ai]) continue;
-                res[ai] = DescribeValue(image, ins.GetImmediate(1), names, stringByVa, FlagDecoder.For(ps[ai].Decode));
+                scanStack = false;
+                continue;
+            }
+            long offset = (long)ins.MemoryDisplacement64;
+            for (int ai = 4; ai < count; ai++)
+            {
+                long slot = ai * 8L;
+                if (done[ai] || offset >= slot + 8 || offset + ins.MemorySize.Bytes <= slot) continue;
+                // A later partial or nonconstant store also kills an earlier known value.
+                if (offset == slot && ins.Mnemonic == Mnemonic.Mov && IsImm(ins.Op1Kind)
+                    && (ins.MemorySize.Bytes == 8 || ins.MemorySize.Bytes == 4 && ps[ai].Type is "DWORD" or "BOOL" or "UINT"))
+                    res[ai] = DescribeValue(image, ins.GetImmediate(1), names, stringByVa, FlagDecoder.For(ps[ai].Decode));
                 done[ai] = true;
                 doneCount++;
             }
@@ -105,27 +115,43 @@ public static class ApiAnnotator
         int found = 0;
         for (long k = idx - 1; k >= 0 && idx - k <= 48 && found < ps.Count; k--)
         {
-            if (!dis.TryDecodeAt(linear.VaAt(k), out var ins)) break;
-            if (StopsScan(ins)) break;
-            if (ins.Mnemonic != Mnemonic.Push) continue;
+            if (!TryPredecessor(linear, dis, k, out var ins)) break;
+            if (ins.Mnemonic != Mnemonic.Push)
+            {
+                if (ins.GetWrittenRegisters().Any(r => r.GetFullRegister() == Register.RSP)
+                    || ins.MemoryBase == Register.ESP && WritesMemory(ins)) break;
+                continue;
+            }
+            if (ins.Op0Kind is OpKind.Immediate16 or OpKind.Immediate8to16
+                || ins.Op0Kind == OpKind.Register && ins.Op0Register.GetSize() == 2
+                || ins.Op0Kind == OpKind.Memory && ins.MemorySize.Bytes == 2) break;
             res[found] = DescribePush(image, ins, names, stringByVa, FlagDecoder.For(ps[found].Decode));
             found++;
         }
         return res;
     }
 
-    /// <summary>Stop the backward scan at anything that ends the call's argument set-up region.</summary>
-    private static bool StopsScan(in Instruction ins) => ins.FlowControl is
-        FlowControl.Call or FlowControl.IndirectCall or FlowControl.UnconditionalBranch
-        or FlowControl.ConditionalBranch or FlowControl.IndirectBranch or FlowControl.Return;
-
-    /// <summary>rcx/rdx/r8/r9 family → arg index 0..3, else -1.</summary>
-    private static int ArgReg(Register r) => r switch
+    private static bool TryPredecessor(LinearIndex linear, Disassembler dis, long k, out Instruction ins)
     {
-        Register.RCX or Register.ECX or Register.CX or Register.CL => 0,
-        Register.RDX or Register.EDX or Register.DX or Register.DL => 1,
-        Register.R8 or Register.R8D or Register.R8W or Register.R8L => 2,
-        Register.R9 or Register.R9D or Register.R9W or Register.R9L => 3,
+        ins = default;
+        return linear.IsReachableCodeAt(k) && dis.TryDecodeAt(linear.VaAt(k), out ins)
+            && ins.NextIP == linear.VaAt(k + 1) && ins.FlowControl == FlowControl.Next;
+    }
+
+    private static bool WritesMemory(in Instruction ins)
+    {
+        for (int i = 0; i < ins.OpCount; i++)
+            if (ins.GetOpKind(i) == OpKind.Memory && ins.GetOpAccess(i).MayWrite())
+                return true;
+        return false;
+    }
+
+    private static int ArgReg(Register full) => full switch
+    {
+        Register.RCX => 0,
+        Register.RDX => 1,
+        Register.R8 => 2,
+        Register.R9 => 3,
         _ => -1,
     };
 
@@ -153,7 +179,7 @@ public static class ApiAnnotator
     private static string? DescribePush(IBinaryImage image, in Instruction ins,
         IReadOnlyDictionary<ulong, string> names, IReadOnlyDictionary<ulong, FoundString> stringByVa, FlagSet? flags)
     {
-        if (IsImm(ins.Op0Kind)) return DescribeValue(image, ins.GetImmediate(0), names, stringByVa, flags);
+        if (IsImm(ins.Op0Kind)) return DescribeValue(image, (uint)ins.GetImmediate(0), names, stringByVa, flags);
         return null;
     }
 

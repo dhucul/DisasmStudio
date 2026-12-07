@@ -1,7 +1,10 @@
 using System.IO;
 using System.IO.Pipes;
+using System.Runtime.Versioning;
 using DisasmStudio.ManagedDebug;
 using DisasmStudio.ManagedDbgHost;
+
+[assembly: SupportedOSPlatform("windows")]
 
 // Out-of-process managed-debug host. The app spawns this (bitness matched to the target), passing a named
 // pipe it already created; we connect back and exchange newline-delimited JSON (MdbgCommand in, MdbgEvent out).
@@ -17,7 +20,7 @@ try { pipe.Connect(15000); }
 catch (Exception ex) { Console.Error.WriteLine("pipe connect failed: " + ex.Message); return 2; }
 
 using var reader = new StreamReader(pipe);
-var writer = new StreamWriter(pipe) { AutoFlush = true };
+using var writer = new StreamWriter(pipe, leaveOpen: true) { AutoFlush = true };
 var writeLock = new object();
 
 void Emit(MdbgEvent ev)

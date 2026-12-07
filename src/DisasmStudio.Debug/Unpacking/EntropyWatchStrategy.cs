@@ -184,7 +184,7 @@ public sealed class EntropyWatchStrategy : IOepStrategy
     private static ulong? FindPrologueInRegion(byte[] code, ulong baseVa, bool is64)
     {
         if (code.Length < 2) return null;
-        var dec = Iced.Intel.Decoder.Create(is64 ? 64 : 32, new Iced.Intel.ByteArrayCodeReader(code));
+        var dec = DisasmStudio.Core.Disasm.X86.Decoder.Create(is64 ? 64 : 32, new DisasmStudio.Core.Disasm.X86.ByteArrayCodeReader(code));
         dec.IP = baseVa;
         ulong end = baseVa + (ulong)code.Length;
 

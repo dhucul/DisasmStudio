@@ -1,6 +1,6 @@
 using DisasmStudio.Core.Disasm;
 using DisasmStudio.Core.Formats;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.Analysis;
 
@@ -23,13 +23,106 @@ public static class JumpTableRecovery
     private const int MaxEntries = 4096;
     private const int UnknownCap = 256;
 
+    internal readonly record struct SelectorTable(ulong Start, ulong End, ulong Load);
+
+    internal static IEnumerable<SelectorTable> FindByteSelectors(IBinaryImage image, Disassembler dis,
+        CodeBitmap code, IReadOnlyDictionary<ulong, ulong[]> jumpTables, CancellationToken token)
+    {
+        if (image.Bitness != 32) yield break;
+        foreach (var (site, targets) in jumpTables)
+        {
+            if (token.IsCancellationRequested) yield break;
+            if (!code.IsInstructionStart(site) || !dis.TryDecodeAt(site, out var jump)
+                || jump.Op0Kind != OpKind.Memory || jump.MemorySize.Bytes != 4 || jump.MemoryIndexScale != 4 || !IsAbsoluteIndexed(jump)
+                || !Previous(site, Mnemonic.Movzx, out var load) || load.Op0Register != jump.MemoryIndex
+                || load.Op1Kind != OpKind.Memory || load.MemorySize.Bytes != 1
+                || load.SegmentPrefix is not (Register.None or Register.DS)
+                || !Previous(load.IP, Mnemonic.Ja, out var guard)
+                || guard.NearBranchTarget >= load.IP && guard.NearBranchTarget < jump.NextIP
+                || !Previous(guard.IP, Mnemonic.Cmp, out var cmp) || cmp.Op0Register == Register.None
+                || !IsImm(cmp.Op1Kind) || cmp.GetImmediate(1) >= MaxEntries) continue;
+
+            // The byte lookup may encode the register as a ModR/M base or a SIB index.
+            bool usesIndex = load.MemoryBase == Register.None && load.MemoryIndex == cmp.Op0Register && load.MemoryIndexScale == 1;
+            bool usesBase = load.MemoryBase == cmp.Op0Register && load.MemoryIndex == Register.None;
+            if (!usesIndex && !usesBase) continue;
+
+            int count = (int)cmp.GetImmediate(1) + 1;
+            ulong begin = load.MemoryDisplacement64;
+            ulong end = begin + (ulong)count;
+            if (image.SectionAt(begin) is not { } section || image.SectionAt(end - 1) != section
+                || code.NextCode(begin, end) != end) continue;
+            byte[] selectors = image.ReadBytesAtVa(begin, count);
+            if (selectors.Length != count) continue;
+
+            var selected = new HashSet<ulong>();
+            foreach (int selector in selectors.Distinct())
+            {
+                ulong slot = jump.MemoryDisplacement64 + (ulong)selector * 4;
+                if (image.ReadBytesAtVa(slot, 4) is not { Length: 4 } pointer) { selected.Clear(); break; }
+                ulong target = BitConverter.ToUInt32(pointer);
+                if (!image.IsExecutableVa(target)) { selected.Clear(); break; }
+                selected.Add(target);
+            }
+            if (selected.Count > 0 && selected.SetEquals(targets))
+                yield return new(begin, end, load.IP);
+        }
+
+        bool Previous(ulong next, Mnemonic mnemonic, out Instruction instruction)
+        {
+            for (ulong length = 1; length <= 15 && length <= next; length++)
+            {
+                ulong address = next - length;
+                if (code.IsInstructionStart(address) && dis.TryDecodeAt(address, out instruction)
+                    && instruction.Mnemonic == mnemonic && instruction.NextIP == next) return true;
+            }
+            instruction = default;
+            return false;
+        }
+
+        static bool IsAbsoluteIndexed(in Instruction instruction) => instruction.MemoryBase == Register.None
+            && instruction.MemoryIndex != Register.None && instruction.SegmentPrefix is Register.None or Register.DS;
+    }
+
+    // Recognize cmp index,N; ja default; jmp [table+index*ptr] from an actual
+    // reachable instruction, even if the initial linear sweep missed the dispatch.
+    internal static bool TryGuardedDispatch(IBinaryImage image, Disassembler dis, in Instruction cmp,
+        IReadOnlyDictionary<ulong, ulong[]>? known, out ulong site, out ulong[] targets)
+    {
+        site = 0;
+        targets = [];
+        if (cmp.Op0Kind != OpKind.Register || !IsImm(cmp.Op1Kind)) return false;
+        ulong last = cmp.GetImmediate(1);
+        if (last >= MaxEntries || !dis.TryDecodeAt(cmp.NextIP, out var guard) || guard.Mnemonic != Mnemonic.Ja)
+            return false;
+        site = guard.NextIP;
+        if (known?.ContainsKey(site) == true || !dis.TryDecodeAt(site, out var jmp)
+            || jmp.Mnemonic != Mnemonic.Jmp || jmp.FlowControl != FlowControl.IndirectBranch
+            || jmp.Op0Kind != OpKind.Memory || jmp.MemoryBase != Register.None
+            || jmp.MemoryIndex != cmp.Op0Register || jmp.SegmentPrefix is not (Register.None or Register.DS)
+            || guard.NearBranchTarget == site)
+            return false;
+        int ptr = image.Bitness / 8;
+        if (ptr is not (4 or 8) || jmp.MemoryIndexScale != ptr || jmp.MemorySize.GetSize() != ptr) return false;
+        return ReadTable(image, jmp.MemoryDisplacement64, ptr, 0, false, (int)last + 1, out targets, exactBound: true);
+    }
+
     public static bool TryRecover(IBinaryImage image, LinearIndex linear, Disassembler dis, ulong jmpVa, out ulong[] targets)
     {
         targets = [];
         if (!dis.TryDecodeAt(jmpVa, out var jmp) || jmp.FlowControl != FlowControl.IndirectBranch) return false;
         // The back-scans below start from IndexOf(jmpVa) and walk preceding instructions; that's only valid if
         // the jmp is an exact indexed entry (IndexOf otherwise returns the nearest-below line, off by one).
-        if (linear.VaAt(linear.IndexOf(jmpVa)) != jmpVa) return false;
+        long line = linear.IndexOf(jmpVa);
+        if (linear.VaAt(line) != jmpVa) return false;
+        if (jmp.Op0Kind == OpKind.Memory && jmp.MemoryIndex != Register.None && line >= 2
+            && dis.TryDecodeAt(linear.VaAt(line - 2), out var cmp) && cmp.Mnemonic == Mnemonic.Cmp
+            && cmp.NextIP == linear.VaAt(line - 1)
+            && TryGuardedDispatch(image, dis, cmp, null, out ulong site, out var guarded) && site == jmpVa)
+        {
+            targets = guarded;
+            return true;
+        }
         return jmp.Op0Kind switch
         {
             OpKind.Memory => TryMemoryTable(image, linear, dis, jmpVa, jmp, out targets),
@@ -105,7 +198,7 @@ public static class JumpTableRecovery
         return ReadTable(image, tableStart, entrySize: 4, baseAddr, isRva: true, count, out targets);
     }
 
-    private static bool ReadTable(IBinaryImage image, ulong tableStart, int entrySize, ulong baseAddr, bool isRva, int count, out ulong[] targets)
+    private static bool ReadTable(IBinaryImage image, ulong tableStart, int entrySize, ulong baseAddr, bool isRva, int count, out ulong[] targets, bool exactBound = false)
     {
         var list = new List<ulong>();
         var seen = new HashSet<ulong>();
@@ -121,10 +214,12 @@ public static class JumpTableRecovery
                 ? (ulong)((long)baseAddr + BitConverter.ToInt32(b, 0))       // signed 32-bit offset from base
                 : entrySize == 8 ? BitConverter.ToUInt64(b, 0) : BitConverter.ToUInt32(b, 0);
             if (!image.IsExecutableVa(t)) break;                              // first non-code entry ends the table
-            if (seen.Add(t)) list.Add(t);
+            list.Add(t); // index is the selector; repeated destinations still occupy slots
+            seen.Add(t);
         }
-        targets = [.. list];
-        return list.Count >= 2;                                              // a 1-target "table" isn't a switch
+        bool valid = exactBound ? list.Count == count : seen.Count >= 2;
+        targets = valid ? [.. list] : [];
+        return valid;
     }
 
     /// <summary>Find a preceding <c>lea reg,[rip+x]</c> that sets <paramref name="reg"/>; returns its absolute target.</summary>

@@ -1,4 +1,4 @@
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.Unpacking;
 
@@ -9,7 +9,7 @@ public static class OepValidator
     public static bool LooksLikeOep(byte[] code, bool is64)
     {
         if (code.Length < 2) return false;
-        var dec = Iced.Intel.Decoder.Create(is64 ? 64 : 32, new ByteArrayCodeReader(code));
+        var dec = DisasmStudio.Core.Disasm.X86.Decoder.Create(is64 ? 64 : 32, new ByteArrayCodeReader(code));
         dec.IP = 0;
         dec.Decode(out var i0);
         if (i0.IsInvalid) return false;

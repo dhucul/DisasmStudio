@@ -18,7 +18,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="ClrDebug" Version="0.4.1" />
     <PackageReference Include="Microsoft.Diagnostics.DbgShim.win-x64" Version="9.0.661903" />
     <PackageReference Include="Microsoft.Diagnostics.DbgShim.win-x86" Version="9.0.661903" />
   </ItemGroup>

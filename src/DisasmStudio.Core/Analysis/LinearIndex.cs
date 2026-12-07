@@ -1,6 +1,6 @@
 namespace DisasmStudio.Core.Analysis;
 
-public enum LinearLineKind { Code, Data, UnreachableDecode }
+public enum LinearLineKind { Code, Data, UnreachableDecode, PointerData, AlignmentPadding, HandlerEntryPadding, SwitchSelectorData, ObservedData, DispatchOperandData }
 
 /// <summary>
 /// The ordered start VA of every line in the linear view — code instructions and data runs — stored
@@ -17,11 +17,23 @@ public sealed class LinearIndex
     private const ulong DataFlag = 1UL << 63;
     private const ulong AddrMask = ~DataFlag;
 
+    public static string? PaddingComment(LinearLineKind kind) => kind switch
+    {
+        LinearLineKind.AlignmentPadding => "alignment padding",
+        LinearLineKind.HandlerEntryPadding => "exception-handler entry padding",
+        _ => null,
+    };
+
     public const string UnreachableComment =
         "unreached decode candidate (no recovered control-flow path; may be inline data)";
 
     private readonly List<ulong[]> _chunks = [];
     private readonly HashSet<long> _unreachableLines = [];
+    private readonly HashSet<long> _pointerLines = [];
+    private readonly Dictionary<long, int> _switchSelectorLines = [];
+    private readonly Dictionary<long, int> _observedDataLines = [];
+    private readonly HashSet<long> _dispatchOperandLines = [];
+    private readonly Dictionary<long, (int Length, LinearLineKind Kind)> _padding = [];
     private int _countInLast;
 
     public long Count { get; private set; }
@@ -30,6 +42,30 @@ public sealed class LinearIndex
         Add(va, isData ? LinearLineKind.Data : LinearLineKind.Code);
 
     public void AddUnreachable(ulong va) => Add(va, LinearLineKind.UnreachableDecode);
+
+    internal void AddPadding(ulong va, int length, LinearLineKind kind = LinearLineKind.AlignmentPadding)
+    {
+        Add(va, kind);
+        _padding.Add(Count - 1, (length, kind));
+    }
+
+    public int PaddingLengthAt(long line) => _padding.GetValueOrDefault(line).Length;
+
+    internal void AddSwitchSelectorData(ulong va, int length)
+    {
+        Add(va, LinearLineKind.SwitchSelectorData);
+        _switchSelectorLines[Count - 1] = length;
+    }
+
+    public int SwitchSelectorLengthAt(long line) => _switchSelectorLines.GetValueOrDefault(line);
+
+    internal void AddObservedData(ulong va, int length)
+    {
+        Add(va, LinearLineKind.ObservedData);
+        _observedDataLines[Count - 1] = length;
+    }
+
+    public int ObservedDataLengthAt(long line) => _observedDataLines.GetValueOrDefault(line);
 
     public void Add(ulong va, LinearLineKind kind)
     {
@@ -43,7 +79,13 @@ public sealed class LinearIndex
             _countInLast = 0;
         }
         if (kind == LinearLineKind.UnreachableDecode) _unreachableLines.Add(Count);
-        _chunks[^1][_countInLast++] = kind == LinearLineKind.Data ? va | DataFlag : va;
+        if (kind == LinearLineKind.PointerData) _pointerLines.Add(Count);
+        if (kind == LinearLineKind.SwitchSelectorData) _switchSelectorLines.Add(Count, 1);
+        if (kind == LinearLineKind.ObservedData) _observedDataLines.Add(Count, 1);
+        if (kind == LinearLineKind.DispatchOperandData) _dispatchOperandLines.Add(Count);
+        _chunks[^1][_countInLast++] = kind is LinearLineKind.Data or LinearLineKind.PointerData or LinearLineKind.AlignmentPadding
+            or LinearLineKind.HandlerEntryPadding or LinearLineKind.SwitchSelectorData or LinearLineKind.ObservedData or LinearLineKind.DispatchOperandData
+            ? va | DataFlag : va;
         Count++;
     }
 
@@ -53,6 +95,8 @@ public sealed class LinearIndex
 
     /// <summary>True if line <paramref name="line"/> is a data run (rendered as db/dd/dq/string) rather than an instruction.</summary>
     public bool IsDataAt(long line) => line >= 0 && line < Count && (RawAt(line) & DataFlag) != 0;
+
+    public bool IsPointerDataAt(long line) => _pointerLines.Contains(line);
 
     /// <summary>True for a presentation-only decode candidate that is not recovered CFG/code-map code.</summary>
     public bool IsUnreachableAt(long line) =>
@@ -64,7 +108,12 @@ public sealed class LinearIndex
     public LinearLineKind KindAt(long line)
     {
         if (line < 0 || line >= Count) throw new ArgumentOutOfRangeException(nameof(line));
-        return IsDataAt(line) ? LinearLineKind.Data
+        return _padding.TryGetValue(line, out var padding) ? padding.Kind
+            : IsPointerDataAt(line) ? LinearLineKind.PointerData
+            : _switchSelectorLines.ContainsKey(line) ? LinearLineKind.SwitchSelectorData
+            : _observedDataLines.ContainsKey(line) ? LinearLineKind.ObservedData
+            : _dispatchOperandLines.Contains(line) ? LinearLineKind.DispatchOperandData
+            : IsDataAt(line) ? LinearLineKind.Data
             : IsUnreachableAt(line) ? LinearLineKind.UnreachableDecode
             : LinearLineKind.Code;
     }
@@ -75,13 +124,20 @@ public sealed class LinearIndex
     public LinearIndex CloneWithRegion(ulong start, ulong end, IReadOnlyList<ulong> codeStarts)
     {
         var ni = new LinearIndex();
+        void CopyLine(long line)
+        {
+            if (_padding.TryGetValue(line, out var padding)) ni.AddPadding(VaAt(line), padding.Length, padding.Kind);
+            else if (_switchSelectorLines.TryGetValue(line, out int length)) ni.AddSwitchSelectorData(VaAt(line), length);
+            else if (_observedDataLines.TryGetValue(line, out int observedLength)) ni.AddObservedData(VaAt(line), observedLength);
+            else ni.Add(VaAt(line), KindAt(line));
+        }
         long i = 0;
         for (; i < Count && VaAt(i) < start; i++)
-            ni.Add(VaAt(i), KindAt(i));
+            CopyLine(i);
         foreach (var s in codeStarts) ni.Add(s);          // re-decoded region is code
         while (i < Count && VaAt(i) < end) i++;            // drop the old region's entries
         for (; i < Count; i++)
-            ni.Add(VaAt(i), KindAt(i));
+            CopyLine(i);
         return ni;
     }
 

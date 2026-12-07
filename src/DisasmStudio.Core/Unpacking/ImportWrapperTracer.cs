@@ -1,4 +1,4 @@
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.Unpacking;
 
@@ -55,7 +55,6 @@ public static class ImportWrapperTracer
         int ptr = is64 ? 8 : 4;
         var regs = new Dictionary<Register, ulong>();
         var stack = new Stack<ulong>();
-        var infoFactory = new InstructionInfoFactory();
 
         for (int n = 0; n < MaxInsPerBlock && dec.IP < end; n++)
         {
@@ -108,12 +107,9 @@ public static class ImportWrapperTracer
             }
             if (!tracked)
             {
-                var info = infoFactory.GetInfo(in ins);
-                foreach (var used in info.GetUsedRegisters())
+                foreach (var written in ins.GetWrittenRegisters())
                 {
-                    if (used.Access is not (OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite))
-                        continue;
-                    Register reg = used.Register.GetFullRegister();
+                    Register reg = written.GetFullRegister();
                     regs.Remove(reg);
                     if (reg is Register.RSP or Register.ESP) stack.Clear();
                 }

@@ -6,8 +6,7 @@ public enum ManagedNodeKind { Assembly, Namespace, Type, NestedType, Method, Pro
 
 /// <summary>
 /// One node of the managed type tree (assembly → namespace → type → member). Deliberately a plain record
-/// carrying an opaque metadata <see cref="Token"/> (0 for the synthetic assembly/namespace containers) rather
-/// than an ICSharpCode handle, so the WPF layer never references the decompiler library. <see cref="ManagedAssembly"/>
+/// carrying an opaque metadata <see cref="Token"/> (0 for the synthetic assembly/namespace containers). <see cref="ManagedAssembly"/>
 /// maps the token back to an <c>EntityHandle</c> when it decompiles the node.
 /// </summary>
 public sealed record ManagedTypeNode(
@@ -28,7 +27,10 @@ public sealed record ManagedResourceEntry(
     string Name,
     ManagedResourceKind Kind,
     int Size,
-    Func<byte[]> GetBytes);
+    Func<byte[]> GetBytes)
+{
+    public bool IsEmbedded { get; init; } = true;
+}
 
 /// <summary>Assembly-level facts shown at the top of the .NET tab.</summary>
 public sealed record AssemblyMetadata(

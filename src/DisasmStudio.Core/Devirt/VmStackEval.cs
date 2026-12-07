@@ -1,6 +1,6 @@
 using DisasmStudio.Core.Disasm;
 using DisasmStudio.Core.Formats;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.Devirt;
 

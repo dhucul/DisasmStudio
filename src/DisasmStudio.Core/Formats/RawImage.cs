@@ -47,7 +47,7 @@ public sealed class RawImage : IBinaryImage, IDisposable
         ImageBase = baseVa;
         Arch = arch;
         // ARM/Thumb are 32-bit, AArch64 is 64-bit; 8051 is 8-bit with a 16-bit code space. 8051 never
-        // reaches Iced, but a few UI paths still construct the Iced Disassembler unconditionally, and
+        // reaches the x86 decoder, but a few UI paths still construct the x86 Disassembler unconditionally, and
         // Decoder.Create only accepts 16/32/64 — so report 16 (never 8). Otherwise honour the x86 bitness.
         Bitness = arch switch
         {

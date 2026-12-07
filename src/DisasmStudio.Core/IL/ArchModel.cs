@@ -1,5 +1,5 @@
 using DisasmStudio.Core.Formats;
-using Iced.Intel;
+using DisasmStudio.Core.Disasm.X86;
 
 namespace DisasmStudio.Core.IL;
 
@@ -54,7 +54,7 @@ public abstract class ArchModel
 }
 
 /// <summary>The x86/x64 model — a behaviour-preserving wrapper over the values that used to be hard-coded
-/// in <c>MediumLifter</c>/<c>IlEmit</c>. Register identity delegates to Iced via the tag carried in
+/// in <c>MediumLifter</c>/<c>IlEmit</c>. Register identity uses the tag carried in
 /// <see cref="RegId"/>, so canonicalization is provably the same as before.</summary>
 public sealed class X86Model : ArchModel
 {
@@ -62,24 +62,24 @@ public sealed class X86Model : ArchModel
     private readonly bool _sysv;
     public X86Model(bool is64, bool sysv) { _is64 = is64; _sysv = sysv; }
 
-    /// <summary>The single Iced→neutral bridge: name (lowercased, as the emitter used to print),
-    /// byte width, and the Iced enum value as the opaque tag.</summary>
-    public static RegId FromIced(Register r) => new(r.ToString().ToLowerInvariant(), r.GetSize(), (int)r);
-    private static Register Iced(RegId r) => (Register)r.Tag;
+    /// <summary>The single x86-to-neutral bridge: name (lowercased, as the emitter used to print),
+    /// byte width, and the x86 enum value as the opaque tag.</summary>
+    public static RegId FromRegister(Register r) => new(r.ToString().ToLowerInvariant(), r.GetSize(), (int)r);
+    private static Register NativeRegister(RegId r) => (Register)r.Tag;
 
     public override RegId Canon(RegId r)
     {
-        var ir = Iced(r);
-        return FromIced(ir.IsGPR() ? ir.GetFullRegister() : ir);
+        var ir = NativeRegister(r);
+        return FromRegister(ir.IsGPR() ? ir.GetFullRegister() : ir);
     }
 
-    public override bool IsStackPtr(RegId canon) => Iced(canon) == Register.RSP;
+    public override bool IsStackPtr(RegId canon) => NativeRegister(canon) == Register.RSP;
 
-    public override bool IsFrameBase(RegId canon) => Iced(canon) is Register.RSP or Register.RBP;
+    public override bool IsFrameBase(RegId canon) => NativeRegister(canon) is Register.RSP or Register.RBP;
 
     public override bool IsCalleeSaved(RegId canon)
     {
-        Register register = Iced(canon);
+        Register register = NativeRegister(canon);
         if (_is64 && _sysv)
             return register is Register.RBX or Register.RBP or Register.RSP
                 or Register.R12 or Register.R13 or Register.R14 or Register.R15;
@@ -90,29 +90,29 @@ public sealed class X86Model : ArchModel
     public override bool IsFullDef(Expr dest) => dest is VarExpr || (dest is RegExpr re && re.Reg.Width >= 4);
 
     private static readonly RegId[] _winArgs =
-        [FromIced(Register.RCX), FromIced(Register.RDX), FromIced(Register.R8), FromIced(Register.R9)];
+        [FromRegister(Register.RCX), FromRegister(Register.RDX), FromRegister(Register.R8), FromRegister(Register.R9)];
     private static readonly RegId[] _sysvArgs =
-        [FromIced(Register.RDI), FromIced(Register.RSI), FromIced(Register.RDX),
-         FromIced(Register.RCX), FromIced(Register.R8), FromIced(Register.R9)];
+        [FromRegister(Register.RDI), FromRegister(Register.RSI), FromRegister(Register.RDX),
+         FromRegister(Register.RCX), FromRegister(Register.R8), FromRegister(Register.R9)];
     public override IReadOnlyList<RegId> ArgRegs => !_is64 ? [] : _sysv ? _sysvArgs : _winArgs;
 
-    public override RegId ReturnReg => FromIced(Register.RAX);
+    public override RegId ReturnReg => FromRegister(Register.RAX);
 
     private static readonly HashSet<RegId> _winCallerSaved =
-        [FromIced(Register.RAX), FromIced(Register.RCX), FromIced(Register.RDX),
-         FromIced(Register.R8), FromIced(Register.R9), FromIced(Register.R10), FromIced(Register.R11)];
+        [FromRegister(Register.RAX), FromRegister(Register.RCX), FromRegister(Register.RDX),
+         FromRegister(Register.R8), FromRegister(Register.R9), FromRegister(Register.R10), FromRegister(Register.R11)];
     private static readonly HashSet<RegId> _sysvCallerSaved =
-        [FromIced(Register.RAX), FromIced(Register.RCX), FromIced(Register.RDX),
-         FromIced(Register.RSI), FromIced(Register.RDI), FromIced(Register.R8),
-         FromIced(Register.R9), FromIced(Register.R10), FromIced(Register.R11)];
+        [FromRegister(Register.RAX), FromRegister(Register.RCX), FromRegister(Register.RDX),
+         FromRegister(Register.RSI), FromRegister(Register.RDI), FromRegister(Register.R8),
+         FromRegister(Register.R9), FromRegister(Register.R10), FromRegister(Register.R11)];
     private static readonly HashSet<RegId> _x86CallerSaved =
-        [FromIced(Register.RAX), FromIced(Register.RCX), FromIced(Register.RDX)];
+        [FromRegister(Register.RAX), FromRegister(Register.RCX), FromRegister(Register.RDX)];
     public override IReadOnlySet<RegId> CallerSaved => !_is64 ? _x86CallerSaved : _sysv ? _sysvCallerSaved : _winCallerSaved;
 
-    public override bool IsArgSlot(RegId baseCanon, long disp) => Iced(baseCanon) == Register.RBP && disp > 0;
+    public override bool IsArgSlot(RegId baseCanon, long disp) => NativeRegister(baseCanon) == Register.RBP && disp > 0;
 }
 
-/// <summary>The AArch64 (ARM64) model — AAPCS64. Registers are identified by name (no Iced tag). A 32-bit
+/// <summary>The AArch64 (ARM64) model — AAPCS64. Registers are identified by name (no x86 tag). A 32-bit
 /// <c>w&lt;N&gt;</c> view is the low half of <c>x&lt;N&gt;</c> and a write to it zero-extends the whole
 /// register, so both canonicalize to <c>x&lt;N&gt;</c> and any GP write is a full definition.</summary>
 public sealed class Arm64Model : ArchModel
@@ -161,7 +161,7 @@ public sealed class Arm64Model : ArchModel
 }
 
 /// <summary>The 32-bit ARM / Thumb model — AAPCS. Registers are 32-bit with no sub-register aliasing;
-/// <c>fp</c>/<c>ip</c>/<c>sp</c>/<c>lr</c>/<c>pc</c> are the ABI names Capstone emits.</summary>
+/// <c>fp</c>/<c>ip</c>/<c>sp</c>/<c>lr</c>/<c>pc</c> are ARM ABI register names.</summary>
 public sealed class Arm32Model : ArchModel
 {
     public override RegId Canon(RegId r) => r;   // no partial-register views on A32

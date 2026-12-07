@@ -45,7 +45,7 @@ public static class FaultLocator
         bool exited = false;
         ulong imageBase = 0;
         // Debugger callbacks can outlive this method because Stop is asynchronous.
-        var done = new ManualResetEventSlim(false);
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         eng.ExceptionObserved += e =>
         {
@@ -61,11 +61,7 @@ public static class FaultLocator
         };
         eng.Exited += code => { exitCode = (uint)code; exited = true; TrySignal(); };
 
-        void TrySignal()
-        {
-            try { done.Set(); }
-            catch (ObjectDisposedException) { }
-        }
+        void TrySignal() => done.TrySetResult();
 
         Log($"Launching {Path.GetFileName(path)} under the debugger (hide layer {(hideFromDebugger ? "on" : "off")}" +
             $"{(sandbox ? ", job-sandboxed" : "")})…");
@@ -73,7 +69,7 @@ public static class FaultLocator
         try { eng.Launch(path); }
         catch (Exception ex) { Log("Launch failed: " + ex.Message); return new FaultLocateResult(false, false, 0, null, 0, sb.ToString()); }
 
-        done.Wait(timeoutMs);
+        done.Task.Wait(timeoutMs);
         if (imageBase == 0) imageBase = eng.ImageBase;
         try { eng.Stop(); } catch { }
 
