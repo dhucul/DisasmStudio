@@ -6,10 +6,16 @@ assemblies to C#. It presents linear, control-flow graph, call-graph, decompiler
 the usual reverse-engineering side panels and fluid navigation. Built to stay crisp on 4K/5K monitors
 and responsive on large files.
 
-## Release 2.38.18
+## Release 2.38.19
 
-The Windows x64 installer is `DisasmStudio-Setup-2.38.18.exe`. It bundles the .NET runtime and both
+The Windows x64 installer is `DisasmStudio-Setup-2.38.19.exe`. It bundles the .NET runtime and both
 the x86 and x64 managed-debug hosts. Local builds place it in `installer/Output/`.
+
+- **Binary analysis.** PE exports include ordinal-only entries, and ELF symbols defined at address zero are preserved.
+- **Headless CLI.** Raw 8051 input defaults to base zero. Unsupported 8051 decompilation and emulation return an error.
+- **Patching and snapshots.** Range reads stay consistent during edits, and invalid snapshot layouts are rejected before writing.
+
+### Previous release 2.38.18
 
 - **Native debugger.** Stack walking now recognizes calls at the start of a readable page. Ending a function
   capture restores the previous exception setting. The capture panel reports a log path only while the file is open.
@@ -427,7 +433,7 @@ For 2.38.18, all 1,544 Release tests passed (1,469 core and 75 WPF). Measured br
 
 ### Build the installer
 
-Release 2.38.18 was packaged with Inno Setup 7. Pass its compiler path to the build script.
+The 2.38.19 installer uses Inno Setup 7. Pass its compiler path to the build script.
 
 ```powershell
 .\installer\build-installer.ps1 -Iscc "$env:ProgramFiles\Inno Setup 7\ISCC.exe"
