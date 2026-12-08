@@ -6,6 +6,17 @@ assemblies to C#. It presents linear, control-flow graph, call-graph, decompiler
 the usual reverse-engineering side panels and fluid navigation. Built to stay crisp on 4K/5K monitors
 and responsive on large files.
 
+## Release 2.38.18
+
+The Windows x64 installer is `DisasmStudio-Setup-2.38.18.exe`. It bundles the .NET runtime and both
+the x86 and x64 managed-debug hosts. Local builds place it in `installer/Output/`.
+
+- **Native debugger.** Stack walking now recognizes calls at the start of a readable page. Ending a function
+  capture restores the previous exception setting. The capture panel reports a log path only while the file is open.
+- **Desktop UI.** Single-stepping emits one running notification per step. Resource previews honor text
+  byte-order marks and show the raw bytes of truncated string-table entries. The string editor checks that
+  the encoded replacement fits the existing allocation.
+
 ## Features
 
 - **Formats:** PE (`.exe`/`.dll`), ELF (32/64-bit, x86/x64 **and ARM/AArch64**, with PLT/GOT dynamic
@@ -44,13 +55,11 @@ and responsive on large files.
 - **Linear view:** a custom, virtualized listing that decodes and formats only the rows on screen,
   so it scrolls smoothly over multi-million-instruction images. Soft syntax colouring, named branch
   targets (`sub_`/`loc_`/imports/exports), inline string comments, and a branch-arrow gutter.
-- **Code/data classification:** a recursive-descent code map (from entry, exports, the PE x64 `.pdata`
-  function table, jump tables, and code pointers found in data — vtables/callbacks), plus a gap scan
-  that recognises function prologues (incl. `endbr64`) in the unreached `.text` gaps to recover
-  indirectly-called functions, determines what's really code; everything else in
-  `.text` — int3 padding, jump tables, literals — renders as data (`db`/`dd`/`dq`/strings) instead of
-  disassembled junk. Typically ~97% code, ~3% data. The same pass discovers indirect-only functions
-  (e.g. COM vtable methods) that have no direct callers.
+- **Code and data in the listing.** Analysis follows control flow from known entry points and uses
+  jump tables, code pointers, and function prologues to discover additional code. The listing labels
+  recognized pointer tables and alignment padding, and preserves overlapping instruction starts reached
+  by real branches. An *unreached decode candidate* marks bytes that decode as an instruction but have
+  no recovered control-flow path. Those bytes may be inline data.
 - **Optional sections (resources, header, data) — IDA-style:** by default only code lands in the
   listing. When you open a file (or later, from the **Sections** panel) you can fold any non-executable
   section — `.rsrc`, `.data`, `.rdata`, `.reloc`, `.pdata` — and the **PE header** into the linear view,
@@ -316,7 +325,8 @@ src/
   DisasmStudio.ManagedDbgHost/ bitness-matched out-of-process ICorDebug host
   DisasmStudio.Wpf/      UI: custom controls, Catppuccin Frappé theme, view-models
 tests/
-  DisasmStudio.Core.Tests/ xUnit regression and integration tests
+  DisasmStudio.Core.Tests/ analysis, decoding, and native debugger regression tests
+  DisasmStudio.Wpf.Tests/  desktop UI and debugger session integration tests
 installer/               self-contained win-x64 publish + Inno Setup packaging
 ```
 
@@ -390,28 +400,42 @@ names (`_Z…`, GCC/Clang/MinGW/ELF) are demangled by a built-in demangler inste
 
 ## Build & run
 
-```
+From the repository root on Windows x64, use the .NET 10 SDK to build and launch the desktop app.
+
+```powershell
 dotnet build DisasmStudio.slnx -c Debug
 dotnet run --project src/DisasmStudio.Wpf
-# or open a target directly:
+```
+
+To open a file on startup, pass its path after `--`.
+
+```powershell
 dotnet run --project src/DisasmStudio.Wpf -- C:\Windows\System32\notepad.exe
 ```
 
-Requires the .NET 10 SDK (Windows). x64.
+### Run the tests
 
-Run the tests with:
+Run the solution to exercise both the core and WPF suites, including native and managed debugger
+sessions that launch the project's own test executable.
 
-```
-dotnet test tests/DisasmStudio.Core.Tests/DisasmStudio.Core.Tests.csproj -c Debug
-```
-
-Build the self-contained installer (including both managed-debug host architectures) with:
-
-```
-powershell -ExecutionPolicy Bypass -File installer/build-installer.ps1
+```powershell
+dotnet test DisasmStudio.slnx -c Release -m:1
 ```
 
-This also requires Inno Setup 6 (`ISCC.exe`).
+For 2.38.18, all 1,544 Release tests passed (1,469 core and 75 WPF). Measured branch coverage was
+46.48% across the six production assemblies, 20.46% in the native debugger, and 17.82% in the WPF app.
+
+### Build the installer
+
+Release 2.38.18 was packaged with Inno Setup 7. Pass its compiler path to the build script.
+
+```powershell
+.\installer\build-installer.ps1 -Iscc "$env:ProgramFiles\Inno Setup 7\ISCC.exe"
+```
+
+With Inno Setup 6 in a standard install location, run `.\installer\build-installer.ps1` without arguments.
+The script publishes the app and both managed-debug hosts, checks the payload for the removed Iced,
+ClrDebug, Capstone, and ILSpy libraries, then compiles the setup executable in `installer/Output/`.
 
 ## Scope
 
