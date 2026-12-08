@@ -12,17 +12,17 @@ public sealed record SnapshotSegment(ulong Va, byte[] Bytes, uint Characteristic
 }
 
 /// <summary>
-/// A multi-segment snapshot of a process's address space — the main image plus the private VM/heap regions a
+/// A multi-segment snapshot of a process's address space â€” the main image plus the private VM/heap regions a
 /// virtualizing protector (Themida/VMProtect) keeps its decrypted bytecode and context in, *outside* the main
 /// PE. Captured by <c>DisasmStudio.Debug.Unpacking.ProcessSnapshot</c> and stored in a small <c>.dssnap</c>
 /// container. Unlike <see cref="PeMemoryImage"/> (one contiguous image) this maps several disjoint VA ranges,
 /// so an indirect jump into a separately-allocated VM region (e.g. <c>jmp [0x780000]</c>) resolves during
-/// analysis. The container's bytes ARE the backing store — each segment's "file offset" is its offset in the
+/// analysis. The container's bytes ARE the backing store â€” each segment's "file offset" is its offset in the
 /// <c>.dssnap</c> data area, so no copy is made on load.
 /// </summary>
 public sealed class ProcessSnapshotImage : IBinaryImage
 {
-    // "DSSNAP01" — the container magic (first 8 bytes).
+    // "DSSNAP01" â€” the container magic (first 8 bytes).
     public static ReadOnlySpan<byte> Magic => "DSSNAP01"u8;
     private const int HeaderSize = 40;
     private const int SegEntrySize = 48;
@@ -81,12 +81,18 @@ public sealed class ProcessSnapshotImage : IBinaryImage
     /// <summary>Serialize a snapshot to a <c>.dssnap</c> file.</summary>
     public static void Write(string path, int bitness, ulong imageBase, ulong entryVa, IReadOnlyList<SnapshotSegment> segments)
     {
+        if (bitness is not (32 or 64)) throw new ArgumentOutOfRangeException(nameof(bitness));
+        ArgumentNullException.ThrowIfNull(segments);
         long dataOffset = checked(HeaderSize + (long)segments.Count * SegEntrySize);
         long total = dataOffset;
-        foreach (var s in segments)
+        ulong previousEnd = 0;
+        foreach (var s in segments.OrderBy(s => s.Va).ThenBy(s => s.Bytes.Length))
         {
             if (s.Va > ulong.MaxValue - (ulong)s.Bytes.Length)
                 throw new ArgumentException("A snapshot segment extends beyond the virtual-address range.", nameof(segments));
+            if (s.Va < previousEnd)
+                throw new ArgumentException("Snapshot segments overlap.", nameof(segments));
+            previousEnd = s.Va + (ulong)s.Bytes.Length;
             total = checked(total + s.Bytes.Length);
         }
         if (total > int.MaxValue)
@@ -149,14 +155,14 @@ public sealed class ProcessSnapshotImage : IBinaryImage
                 throw new BinaryFormatException($"Invalid process snapshot segment {i}.");
             segs.Add(new Seg(va, (int)start, (int)size, ch, name));
         }
-        segs.Sort((x, y) => x.Va.CompareTo(y.Va));
+        segs.Sort((x, y) => x.Va != y.Va ? x.Va.CompareTo(y.Va) : x.Size.CompareTo(y.Size));
         for (int i = 1; i < segs.Count; i++)
         {
             var previous = segs[i - 1];
             if (previous.Va + (ulong)previous.Size > segs[i].Va)
                 throw new BinaryFormatException("Process snapshot contains overlapping virtual-address segments.");
         }
-        var byBacking = segs.OrderBy(s => s.Start).ToArray();
+        var byBacking = segs.OrderBy(s => s.Start).ThenBy(s => s.Size).ToArray();
         for (int i = 1; i < byBacking.Length; i++)
             if ((long)byBacking[i - 1].Start + byBacking[i - 1].Size > byBacking[i].Start)
                 throw new BinaryFormatException("Process snapshot contains overlapping backing segments.");
@@ -200,7 +206,7 @@ public sealed class ProcessSnapshotImage : IBinaryImage
         int avail = s.Size - (int)(va - s.Va);                 // do not bleed past this segment into the gap
         count = Math.Min(count, avail);
         var outBuf = new byte[count];
-        Array.Copy(_backing, s.Start + (int)(va - s.Va), outBuf, 0, count);
+        _edits.CopyTo(s.Start + (int)(va - s.Va), outBuf);
         return outBuf;
     }
 
@@ -211,7 +217,7 @@ public sealed class ProcessSnapshotImage : IBinaryImage
         var s = _segs[i];
         int avail = s.Size - (int)(va - s.Va);
         int n = Math.Min(dest.Length, avail);
-        _backing.AsSpan(s.Start + (int)(va - s.Va), n).CopyTo(dest);
+        _edits.CopyTo(s.Start + (int)(va - s.Va), dest[..n]);
         return n;
     }
 
@@ -236,7 +242,7 @@ public sealed class ProcessSnapshotImage : IBinaryImage
     public IReadOnlyDictionary<int, byte> Patches => _edits.Patches;
     public bool Undo() => _edits.Undo();
     public bool CanUndo => _edits.CanUndo;
-    public void SavePatchedAs(string path) => File.WriteAllBytes(path, _backing);
+    public void SavePatchedAs(string path) => _edits.SaveAs(path);
 
     private static void WriteU32(byte[] b, int o, uint v) => BitConverter.GetBytes(v).CopyTo(b, o);
     private static void WriteU64(byte[] b, int o, ulong v) => BitConverter.GetBytes(v).CopyTo(b, o);

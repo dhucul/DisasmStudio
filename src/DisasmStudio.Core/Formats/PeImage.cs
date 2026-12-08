@@ -174,17 +174,7 @@ public sealed class PeImage : IBinaryImage, IDisposable
         return _f.ReadBytes(offset, Math.Min(count, available));
     }
 
-    public int ReadVa(ulong va, Span<byte> dest)
-    {
-        int n = 0;
-        for (; n < dest.Length; n++)
-        {
-            int off = VaToOffset(va + (ulong)n);
-            if (off < 0) break;
-            dest[n] = _f.ReadByte(off);
-        }
-        return n;
-    }
+    public int ReadVa(ulong va, Span<byte> dest) => _f.ReadVa(this, va, dest);
 
     // ---- PE header fields ----
     private int OptHeader => _peHeader + 24;
@@ -438,35 +428,46 @@ public sealed class PeImage : IBinaryImage, IDisposable
     private void ParseExports()
     {
         var (dirRva, dirSize) = DataDir(0); // Export
-        if (dirRva == 0) return;
-        int dir = RvaToOffset(dirRva);
-        if (dir < 0) return;
+        bool Table(uint rva, int width, out int offset, out int available)
+        {
+            offset = -1;
+            available = 0;
+            return rva != 0 && ImageBase <= ulong.MaxValue - rva &&
+                TryFileSpan(ImageBase + rva, width, out offset, out available);
+        }
 
+        if (dirSize < 40 || !Table(dirRva, 40, out int dir, out _)) return;
         uint ordinalBase = _f.ReadU32(dir + 0x10);
         uint numFuncs = _f.ReadU32(dir + 0x14);
         uint numNames = _f.ReadU32(dir + 0x18);
-        int eat = RvaToOffset(_f.ReadU32(dir + 0x1C));
-        int nameTbl = RvaToOffset(_f.ReadU32(dir + 0x20));
-        int ordTbl = RvaToOffset(_f.ReadU32(dir + 0x24));
-        if (eat < 0 || nameTbl < 0 || ordTbl < 0) return;
+        if (!Table(_f.ReadU32(dir + 0x1C), 4, out int eat, out int eatBytes)) return;
+        int slots = (int)Math.Min(numFuncs, (uint)Math.Min(65536, eatBytes / 4));
+        var named = new HashSet<int>();
 
-        uint exportLo = dirRva, exportHi = dirRva + dirSize;
-        for (uint i = 0; i < numNames && i < 0x10000; i++)
+        void AddExport(int slot, string name)
         {
-            int nameRvaOff = nameTbl + (int)i * 4;
-            uint nameRva = _f.ReadU32(nameRvaOff);
-            ushort ord = _f.ReadU16(ordTbl + (int)i * 2);
-            if (ord >= numFuncs) continue;
-            int eatOff = eat + ord * 4;
-            if (eatOff < 0 || eatOff + 4 > _f.Length) continue;   // EAT index must stay in the file
-            uint funcRva = _f.ReadU32(eatOff);
-            if (funcRva == 0) continue;
-            if (funcRva >= exportLo && funcRva < exportHi) continue; // forwarder, not code
-
-            string name = _f.ReadAsciiZ(RvaToOffset(nameRva));
-            if (name.Length == 0) name = $"export_{ordinalBase + ord}";
-            _symbols.Add(new NamedSymbol(ImageBase + funcRva, name, NamedSymbolKind.Export));
+            uint rva = _f.ReadU32(eat + slot * 4);
+            if (rva == 0 || (rva >= dirRva && rva - dirRva < dirSize) || ImageBase > ulong.MaxValue - rva)
+                return;
+            _symbols.Add(new NamedSymbol(ImageBase + rva, name, NamedSymbolKind.Export));
         }
+
+        if (Table(_f.ReadU32(dir + 0x20), 4, out int names, out int nameBytes) &&
+            Table(_f.ReadU32(dir + 0x24), 2, out int ordinals, out int ordinalBytes))
+        {
+            int count = (int)Math.Min(numNames, (uint)Math.Min(65536, Math.Min(nameBytes / 4, ordinalBytes / 2)));
+            for (int i = 0; i < count; i++)
+            {
+                int slot = _f.ReadU16(ordinals + i * 2);
+                if (slot >= slots || !Table(_f.ReadU32(names + i * 4), 1, out int offset, out int available)) continue;
+                string name = _f.ReadAsciiZ(offset, Math.Min(available, 1024));
+                if (name.Length == 0) continue;
+                named.Add(slot);
+                AddExport(slot, name);
+            }
+        }
+        for (int slot = 0; slot < slots; slot++)
+            if (!named.Contains(slot)) AddExport(slot, $"export_{(ulong)ordinalBase + (uint)slot}");
     }
 
     // ---- exception directory (.pdata RUNTIME_FUNCTION table, x64) ----
@@ -585,5 +586,7 @@ public sealed class PeImage : IBinaryImage, IDisposable
             throw new BinaryFormatException("PE machine and optional header bitness disagree.");
         if (SizeOfOptionalHeader < (Is64Bit ? 112 : 96) || !_f.InBounds(OptHeader, SizeOfOptionalHeader))
             throw new BinaryFormatException("Truncated PE optional header.");
+        if (!_f.InBounds(SectionTableOffset, NumberOfSections * 40))
+            throw new BinaryFormatException("Truncated PE section table.");
     }
 }

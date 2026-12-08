@@ -45,6 +45,11 @@ public static class Headless
 
         try
         {
+            if (image.Is8051 && verb is ("decompile" or "emulate"))
+            {
+                Console.Error.WriteLine($"{verb} requires an IL lifter. The 8051 supports disassembly only for this operation.");
+                return 2;
+            }
             AnalysisResult result;
             try { result = AnalysisEngine.Analyze(image, BuildOptions(opt, image), opt.Verbose ? new SyncProgress(s => Console.Error.WriteLine(s)) : null); }
             catch (Exception ex) { Console.Error.WriteLine($"analysis failed: {ex.Message}"); return 2; }
@@ -118,6 +123,7 @@ public static class Headless
     {
         var img = r.Image;
         int cap = opt.Limit;
+        int exportCount = img.Symbols.Count(s => s.Kind == NamedSymbolKind.Export);
         var funcs = r.Functions.OrderBy(f => f.Va).Take(cap)
             .Select(f => new
             {
@@ -125,11 +131,11 @@ public static class Headless
                 name = f.Name,
                 section = img.SectionAt(f.Va)?.Name ?? "",
                 noreturn = f.IsNoReturn,
-            }).ToList();
-        var strings = r.Strings.Take(cap).Select(s => new { va = Hex(s.Va), text = s.Text, wide = s.Wide }).ToList();
-        var imports = img.Imports.Take(cap).Select(i => new { va = Hex(i.IatVa), module = i.Module, name = i.Name }).ToList();
+            });
+        var strings = r.Strings.Take(cap).Select(s => new { va = Hex(s.Va), text = s.Text, wide = s.Wide });
+        var imports = img.Imports.Take(cap).Select(i => new { va = Hex(i.IatVa), module = i.Module, name = i.Name });
         var exports = img.Symbols.Where(s => s.Kind == NamedSymbolKind.Export).Take(cap)
-            .Select(s => new { va = Hex(s.Va), name = s.Name }).ToList();
+            .Select(s => new { va = Hex(s.Va), name = s.Name });
 
         if (opt.Json)
         {
@@ -141,7 +147,7 @@ public static class Headless
                 bits = img.Bitness,
                 imageBase = Hex(img.ImageBase),
                 entry = Hex(img.EntryVa),
-                counts = new { functions = r.Functions.Count, strings = r.Strings.Count, imports = img.Imports.Count, exports = img.Symbols.Count(s => s.Kind == NamedSymbolKind.Export), warnings = r.Warnings.Count },
+                counts = new { functions = r.Functions.Count, strings = r.Strings.Count, imports = img.Imports.Count, exports = exportCount, warnings = r.Warnings.Count },
                 warnings = r.Warnings,
                 functions = funcs,
                 strings,
@@ -153,7 +159,7 @@ public static class Headless
         }
 
         w.WriteLine($"{Path.GetFileName(img.FilePath)}   {img.FormatName}   {img.ArchName}   base {Hex(img.ImageBase)}   entry {Hex(img.EntryVa)}");
-        w.WriteLine($"functions {r.Functions.Count:N0}   strings {r.Strings.Count:N0}   imports {img.Imports.Count:N0}   exports {exports.Count:N0}");
+        w.WriteLine($"functions {r.Functions.Count:N0}   strings {r.Strings.Count:N0}   imports {img.Imports.Count:N0}   exports {exportCount:N0}");
         foreach (var warn in r.Warnings) w.WriteLine($"  ! {warn}");
         if (opt.Has("functions")) { w.WriteLine("\n[functions]"); foreach (var f in funcs) w.WriteLine($"  {f.va}  {f.name}  ({f.section}){(f.noreturn ? "  [noreturn]" : "")}"); }
         if (opt.Has("strings")) { w.WriteLine("\n[strings]"); foreach (var s in strings) w.WriteLine($"  {s.va}  {(s.wide ? "L" : "")}\"{s.text}\""); }
@@ -202,7 +208,13 @@ public static class Headless
             Console.Error.WriteLine("callgraph: no functions were discovered.");
             return 2;
         }
-        ulong root = g.ContainingFunction(requested) ?? requested;
+        ulong? containing = g.ContainingFunction(requested);
+        if (containing is null && !r.FunctionByVa.ContainsKey(requested) && g.Callers(requested).Count == 0)
+        {
+            Console.Error.WriteLine($"callgraph: no function or call target at {Hex(requested)}.");
+            return 2;
+        }
+        ulong root = containing ?? requested;
         w.WriteLine($"{(callers ? "callers" : "callees")} of {NameFor(r, root)} ({g.EdgeCount:N0} edges)");
         PrintTree(w, r, g, root, callers, opt.Depth);
         return 0;
@@ -274,7 +286,7 @@ public static class Headless
         {
             var arch = ParseArch(opt.Arch);
             int bits = arch is Architecture.X64 or Architecture.Arm64 ? 64 : arch is Architecture.I8051 ? 16 : 32;
-            ulong baseVa = opt.Base ?? (bits == 64 ? 0x140000000UL : 0x400000UL);
+            ulong baseVa = opt.Base ?? (arch == Architecture.I8051 ? 0UL : bits == 64 ? 0x140000000UL : 0x400000UL);
             ulong entry = opt.Entry ?? baseVa;
             return RawImage.Load(opt.Input!, baseVa, bits, entry, arch, null);
         }

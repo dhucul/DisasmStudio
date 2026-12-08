@@ -546,17 +546,7 @@ public sealed class MachOImage : IBinaryImage, IDisposable
         return _f.ReadBytes(offset, Math.Min(count, available));
     }
 
-    public int ReadVa(ulong va, Span<byte> dest)
-    {
-        int n = 0;
-        for (; n < dest.Length; n++)
-        {
-            int off = VaToOffset(va + (ulong)n);
-            if (off < 0) break;
-            dest[n] = _f.ReadByte(off);
-        }
-        return n;
-    }
+    public int ReadVa(ulong va, Span<byte> dest) => _f.ReadVa(this, va, dest);
 }
 
 /// <summary>One architecture slice inside a fat/universal Mach-O.</summary>

@@ -159,7 +159,7 @@ public sealed class PeMemoryImage : IBinaryImage
     public IReadOnlyDictionary<int, byte> Patches => _edits.Patches;
     public bool Undo() => _edits.Undo();
     public bool CanUndo => _edits.CanUndo;
-    public void SavePatchedAs(string path) => File.WriteAllBytes(path, _bytes);
+    public void SavePatchedAs(string path) => _edits.SaveAs(path);
 
     public Section? SectionAt(ulong va)
     {
@@ -183,7 +183,7 @@ public sealed class PeMemoryImage : IBinaryImage
         if (off < 0 || count <= 0) return [];
         count = Math.Min(count, _bytes.Length - off);
         var b = new byte[count];
-        Array.Copy(_bytes, off, b, 0, count);
+        _edits.CopyTo(off, b);
         return b;
     }
 
@@ -192,7 +192,7 @@ public sealed class PeMemoryImage : IBinaryImage
         int off = VaToOffset(va);
         if (off < 0 || dest.Length == 0) return 0;
         int n = Math.Min(dest.Length, _bytes.Length - off);
-        _bytes.AsSpan(off, n).CopyTo(dest);
+        _edits.CopyTo(off, dest[..n]);
         return n;
     }
 

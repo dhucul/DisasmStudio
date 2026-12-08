@@ -7,6 +7,7 @@ namespace DisasmStudio.Core.Formats;
 internal sealed class InPlacePatchMap
 {
     private readonly byte[] _backing;
+    private readonly object _gate = new();
     private readonly Dictionary<int, byte> _patches = [];
     private readonly Dictionary<int, byte> _originalBytes = [];
     private readonly List<Dictionary<int, UndoByte>> _undo = [];
@@ -15,58 +16,80 @@ internal sealed class InPlacePatchMap
 
     public InPlacePatchMap(byte[] backing) => _backing = backing;
 
-    public bool IsDirty => _patches.Count != 0;
-    public int PatchCount => _patches.Count;
-    public IReadOnlyDictionary<int, byte> Patches => _patches;
-    public bool CanUndo => _undo.Count != 0;
+    public bool IsDirty => PatchCount != 0;
+    public int PatchCount { get { lock (_gate) return _patches.Count; } }
+    public IReadOnlyDictionary<int, byte> Patches { get { lock (_gate) return new Dictionary<int, byte>(_patches); } }
+    public bool CanUndo { get { lock (_gate) return _undo.Count != 0; } }
+
+    public void CopyTo(int offset, Span<byte> destination)
+    {
+        lock (_gate) _backing.AsSpan(offset, destination.Length).CopyTo(destination);
+    }
+
+    public void SaveAs(string path)
+    {
+        lock (_gate) File.WriteAllBytes(path, _backing);
+    }
 
     public void Patch(int offset, ReadOnlySpan<byte> bytes)
     {
-        if (bytes.Length == 0 || offset < 0 || offset > _backing.Length - bytes.Length) return;
-
-        int count = bytes.Length;
-        var transaction = new Dictionary<int, UndoByte>(count);
-        for (int i = 0; i < count; i++)
+        lock (_gate)
         {
-            int currentOffset = offset + i;
-            bool hadPatch = _patches.ContainsKey(currentOffset);
-            byte previous = _backing[currentOffset];
-            transaction[currentOffset] = new UndoByte(hadPatch, previous);
-            _originalBytes.TryAdd(currentOffset, previous);
-            _backing[currentOffset] = bytes[i];
-            _patches[currentOffset] = bytes[i];
+            if (bytes.Length == 0 || offset < 0 || offset > _backing.Length - bytes.Length) return;
+
+            int count = bytes.Length;
+            var transaction = new Dictionary<int, UndoByte>(count);
+            for (int i = 0; i < count; i++)
+            {
+                int currentOffset = offset + i;
+                bool hadPatch = _patches.ContainsKey(currentOffset);
+                byte previous = _backing[currentOffset];
+                transaction[currentOffset] = new UndoByte(hadPatch, previous);
+                _originalBytes.TryAdd(currentOffset, previous);
+                _backing[currentOffset] = bytes[i];
+                _patches[currentOffset] = bytes[i];
+            }
+            _undo.Add(transaction);
         }
-        _undo.Add(transaction);
     }
 
     public void RevertPatch(int offset, int count)
     {
-        if (offset < 0 || count <= 0 || offset >= _backing.Length) return;
-
-        int end = offset + Math.Min(count, _backing.Length - offset);
-        for (int currentOffset = offset; currentOffset < end; currentOffset++)
+        lock (_gate)
         {
-            if (!_patches.ContainsKey(currentOffset)) continue;
-            if (_originalBytes.TryGetValue(currentOffset, out byte original))
-                _backing[currentOffset] = original;
-            _patches.Remove(currentOffset);
+            if (offset < 0 || count <= 0 || offset >= _backing.Length) return;
+
+            int end = offset + Math.Min(count, _backing.Length - offset);
+            for (int currentOffset = offset; currentOffset < end; currentOffset++)
+            {
+                if (!_patches.ContainsKey(currentOffset)) continue;
+                if (_originalBytes.TryGetValue(currentOffset, out byte original))
+                    _backing[currentOffset] = original;
+                _patches.Remove(currentOffset);
+            }
         }
     }
 
-    public bool IsPatchedAt(int offset) => _patches.ContainsKey(offset);
+    public bool IsPatchedAt(int offset)
+    {
+        lock (_gate) return _patches.ContainsKey(offset);
+    }
 
     public bool Undo()
     {
-        if (_undo.Count == 0) return false;
-
-        var transaction = _undo[^1];
-        _undo.RemoveAt(_undo.Count - 1);
-        foreach (var (offset, undo) in transaction)
+        lock (_gate)
         {
-            _backing[offset] = undo.Previous;
-            if (undo.HadPatch) _patches[offset] = undo.Previous;
-            else _patches.Remove(offset);
+            if (_undo.Count == 0) return false;
+
+            var transaction = _undo[^1];
+            _undo.RemoveAt(_undo.Count - 1);
+            foreach (var (offset, undo) in transaction)
+            {
+                _backing[offset] = undo.Previous;
+                if (undo.HadPatch) _patches[offset] = undo.Previous;
+                else _patches.Remove(offset);
+            }
+            return true;
         }
-        return true;
     }
 }

@@ -33,6 +33,8 @@ public static class Decompiler
     private static LiftedFunction LiftLow(Function fn, AnalysisResult result, IInstructionDecoder? decoder = null)
     {
         var image = result.AnalysisImage;
+        if (image.Is8051)
+            throw new NotSupportedException("8051 IL lifting is unavailable.");
         if (image.IsArm)
         {
             using var arm = new ArmLifter(image, result.Names, result.JumpTables);

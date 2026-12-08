@@ -20,6 +20,7 @@ public sealed class ElfImage : IBinaryImage, IDisposable
     private readonly List<NamedSymbol> _symbols = [];
     private readonly List<ImportEntry> _imports = [];
     private readonly Dictionary<ulong, ImportEntry> _importsByIat = [];
+    private int _shStrSize;
     private int _shStrBase = -1;             // .shstrtab file offset, or -1 when there are no section headers
 
     public string FilePath { get; }
@@ -153,17 +154,7 @@ public sealed class ElfImage : IBinaryImage, IDisposable
         return _f.ReadBytes(offset, Math.Min(count, available));
     }
 
-    public int ReadVa(ulong va, Span<byte> dest)
-    {
-        int n = 0;
-        for (; n < dest.Length; n++)
-        {
-            int off = VaToOffset(va + (ulong)n);
-            if (off < 0) break;
-            dest[n] = _f.ReadByte(off);
-        }
-        return n;
-    }
+    public int ReadVa(ulong va, Span<byte> dest) => _f.ReadVa(this, va, dest);
 
     // ---- header parsing ----
     private ulong ShOff => _is64 ? _f.ReadU64(0x28) : _f.ReadU32(0x20);
@@ -208,7 +199,14 @@ public sealed class ElfImage : IBinaryImage, IDisposable
                 _f.ReadU32(b + 20), _f.ReadU32(b + 24), _f.ReadU32(b + 28), _f.ReadU32(b + 36), _f.ReadU32(b + 0));
     }
 
-    private string SectionName(int idx) => _shStrBase >= 0 ? _f.ReadAsciiZ(_shStrBase + (int)ReadShdr(idx).name, 256) : "";
+    private string ReadTableString(ulong table, ulong size, uint index)
+    {
+        if (index >= size || table > (ulong)_f.Length || size > (ulong)_f.Length - table) return "";
+        return _f.ReadAsciiZ((int)(table + index), (int)Math.Min(256UL, size - index));
+    }
+
+    private string SectionName(int idx) => _shStrBase < 0 ? "" :
+        ReadTableString((ulong)_shStrBase, (ulong)_shStrSize, ReadShdr(idx).name);
 
     private int FindSection(string name)
     {
@@ -230,6 +228,7 @@ public sealed class ElfImage : IBinaryImage, IDisposable
                 names.size > (ulong)_f.Length - names.offset || names.offset > int.MaxValue)
                 throw new BinaryFormatException("Invalid ELF section-name string table.");
             _shStrBase = (int)names.offset;
+            _shStrSize = (int)names.size;
         }
 
         for (int i = 0; i < count; i++)
@@ -237,7 +236,7 @@ public sealed class ElfImage : IBinaryImage, IDisposable
             var sh = ReadShdr(i);
             if (sh.addr > ulong.MaxValue - sh.size)
                 throw new BinaryFormatException($"ELF section {i} has an overflowing virtual range.");
-            string name = _shStrBase >= 0 ? _f.ReadAsciiZ(_shStrBase + (int)sh.name, 256) : $"sec{i}";
+            string name = _shStrBase >= 0 ? ReadTableString((ulong)_shStrBase, (ulong)_shStrSize, sh.name) : $"sec{i}";
             bool nobits = sh.type == 8; // SHT_NOBITS (.bss)
             int fileOffset = 0, fileSize = 0;
             if (!nobits)
@@ -314,9 +313,11 @@ public sealed class ElfImage : IBinaryImage, IDisposable
             var sh = ReadShdr(i);
             if (sh.type is not (2 or 11)) continue; // SHT_SYMTAB / SHT_DYNSYM
             if (sh.link >= count) continue;
-            int strBase = (int)ReadShdr((int)sh.link).offset;
+            var strings = ReadShdr((int)sh.link);
+            if (strings.type != 3) continue;
             if (sh.entsize > int.MaxValue) continue;
             int entSize = sh.entsize > 0 ? (int)sh.entsize : (_is64 ? 24 : 16);
+            if (entSize < (_is64 ? 24 : 16)) continue;
             int n = entSize > 0 ? (int)(sh.size / (ulong)entSize) : 0;
 
             for (int k = 0; k < n && k < 500_000 && _symbols.Count < 1_000_000; k++)
@@ -327,8 +328,9 @@ public sealed class ElfImage : IBinaryImage, IDisposable
                 else { stName = _f.ReadU32(e + 0); stValue = _f.ReadU32(e + 4); stInfo = _f.ReadByte(e + 12); }
 
                 int type = stInfo & 0xF; // STT_FUNC == 2, STT_OBJECT == 1
-                if (type is not (1 or 2) || stValue == 0) continue;
-                string name = _f.ReadAsciiZ(strBase + (int)stName, 256);
+                ushort section = _f.ReadU16(e + (_is64 ? 6 : 14));
+                if (type is not (1 or 2) || section == 0 || section == 0xFFF2) continue;
+                string name = ReadTableString(strings.offset, strings.size, stName);
                 if (name.Length == 0) continue;
                 var kind = type == 2 ? NamedSymbolKind.Function : NamedSymbolKind.Data;
                 _symbols.Add(new NamedSymbol(stValue, name, kind));
@@ -353,7 +355,8 @@ public sealed class ElfImage : IBinaryImage, IDisposable
         if (rel.link >= (uint)count) return;
         var dynsym = ReadShdr((int)rel.link);          // the linked symbol table (.dynsym)
         if (dynsym.link >= (uint)count) return;
-        int dynstrBase = (int)ReadShdr((int)dynsym.link).offset;
+        var dynstr = ReadShdr((int)dynsym.link);
+        if (dynstr.type != 3 || dynsym.type is not (2 or 11)) return;
         if (dynsym.entsize > int.MaxValue) return;
         int symEnt = dynsym.entsize > 0 ? (int)dynsym.entsize : (_is64 ? 24 : 16);
 
@@ -369,6 +372,7 @@ public sealed class ElfImage : IBinaryImage, IDisposable
         // Elf64_Rela=24, Elf32_Rela=12, Elf64_Rel=16, Elf32_Rel=8 (only used when sh_entsize is 0).
         if (rel.entsize > int.MaxValue) return;
         int relEnt = rel.entsize > 0 ? (int)rel.entsize : (rela ? (_is64 ? 24 : 12) : (_is64 ? 16 : 8));
+        if (symEnt < (_is64 ? 24 : 16) || relEnt < (rela ? (_is64 ? 24 : 12) : (_is64 ? 16 : 8))) return;
         int nrel = relEnt > 0 ? (int)(rel.size / (ulong)relEnt) : 0;
 
         for (int i = 0; i < nrel && i < 200_000; i++)
@@ -379,9 +383,10 @@ public sealed class ElfImage : IBinaryImage, IDisposable
             else { rOffset = _f.ReadU32(e + 0); rInfo = _f.ReadU32(e + 4); }
             uint symIdx = _is64 ? (uint)(rInfo >> 32) : (uint)(rInfo >> 8);
 
-            int se = (int)dynsym.offset + (int)symIdx * symEnt;
+            if (symIdx >= dynsym.size / (ulong)symEnt) continue;
+            int se = checked((int)(dynsym.offset + (ulong)symIdx * (ulong)symEnt));
             uint stName = _f.ReadU32(se + 0);
-            string name = _f.ReadAsciiZ(dynstrBase + (int)stName, 256);
+            string name = ReadTableString(dynstr.offset, dynstr.size, stName);
             if (name.Length == 0) continue;
 
             var entry = new ImportEntry("", name, rOffset);

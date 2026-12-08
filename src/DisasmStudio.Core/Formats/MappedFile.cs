@@ -96,7 +96,7 @@ public sealed class MappedFile : IDisposable
             try { return _view.ReadUInt16(o); }
             catch (ObjectDisposedException) { return 0; }
         }
-        return (ushort)(ReadByte(o) | ReadByte(o + 1) << 8);
+        lock (_editLock) return (ushort)(ReadByte(o) | ReadByte(o + 1) << 8);
     }
     public uint ReadU32(int o)
     {
@@ -105,7 +105,7 @@ public sealed class MappedFile : IDisposable
             try { return _view.ReadUInt32(o); }
             catch (ObjectDisposedException) { return 0; }
         }
-        return (uint)(ReadByte(o) | ReadByte(o + 1) << 8 | ReadByte(o + 2) << 16 | ReadByte(o + 3) << 24);
+        lock (_editLock) return (uint)(ReadByte(o) | ReadByte(o + 1) << 8 | ReadByte(o + 2) << 16 | ReadByte(o + 3) << 24);
     }
     public int ReadI32(int o) => (int)ReadU32(o);
     public ulong ReadU64(int o)
@@ -115,7 +115,7 @@ public sealed class MappedFile : IDisposable
             try { return _view.ReadUInt64(o); }
             catch (ObjectDisposedException) { return 0; }
         }
-        return ReadU32(o) | (ulong)ReadU32(o + 4) << 32;
+        lock (_editLock) return ReadU32(o) | (ulong)ReadU32(o + 4) << 32;
     }
 
     internal byte[] ReadSnapshot()
@@ -138,7 +138,11 @@ public sealed class MappedFile : IDisposable
         try { _view.ReadArray(offset, b, 0, count); }
         catch (ObjectDisposedException) { return []; }
         if (HasPatches)
-            for (int i = 0; i < count; i++) if (_patches.TryGetValue(offset + i, out var p)) b[i] = p;
+        {
+            lock (_editLock)
+                for (int i = 0; i < count; i++)
+                    if (_patches.TryGetValue(offset + i, out var p)) b[i] = p;
+        }
         return b;
     }
 
@@ -148,8 +152,25 @@ public sealed class MappedFile : IDisposable
         int length = Length;
         if (offset < 0 || offset >= length) return 0;
         int count = Math.Min(dest.Length, length - offset);
-        for (int i = 0; i < count; i++) dest[i] = ReadByte(offset + i);
+        lock (_editLock)
+            for (int i = 0; i < count; i++) dest[i] = ReadByte(offset + i);
         return count;
+    }
+
+    // A single VA read may cross adjacent sections with unrelated backing offsets.
+    internal int ReadVa(IBinaryImage image, ulong va, Span<byte> destination)
+    {
+        lock (_editLock)
+        {
+            int count = 0;
+            for (; count < destination.Length && (ulong)count <= ulong.MaxValue - va; count++)
+            {
+                int offset = image.VaToOffset(va + (ulong)count);
+                if (offset < 0) break;
+                destination[count] = ReadByte(offset);
+            }
+            return count;
+        }
     }
 
     // ---- patching ----
@@ -157,8 +178,8 @@ public sealed class MappedFile : IDisposable
     public int PatchCount => Volatile.Read(ref _patchCount);
     public bool IsPatched(int offset) => _patches.ContainsKey(offset);
 
-    /// <summary>The live edit map (file offset → new value) — a read-only view, for persisting into a project.</summary>
-    public IReadOnlyDictionary<int, byte> Patches => _patches;
+    /// <summary>A snapshot of the edit map (file offset → new value) — a read-only view, for persisting into a project.</summary>
+    public IReadOnlyDictionary<int, byte> Patches { get { lock (_editLock) return new Dictionary<int, byte>(_patches); } }
 
     /// <summary>Overlay <paramref name="bytes"/> at <paramref name="offset"/> (in-memory; persisted by <see cref="SaveAs"/>).
     /// Recorded as one undo step.</summary>
