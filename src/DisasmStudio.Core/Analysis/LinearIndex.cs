@@ -5,17 +5,15 @@ public enum LinearLineKind { Code, Data, UnreachableDecode, PointerData, Alignme
 /// <summary>
 /// The ordered start VA of every line in the linear view — code instructions and data runs — stored
 /// as fixed-size chunks so even a many-million-line image never allocates one giant array on the LOH.
-/// Each entry packs the data flag in the unused top bit; rare unreachable-decode lines use a sparse side set, so a line
-/// costs ~8 bytes and classification is free. Line <c>k</c> → <see cref="VaAt"/> is O(1) and the view
-/// decodes/renders only the rows on screen.
+/// Full-width addresses and one data bit per row are stored separately so high kernel VAs round-trip.
+/// Line-to-address lookup is O(1); uncommon classifications use sparse side tables.
 /// </summary>
 public sealed class LinearIndex
 {
     private const int ChunkBits = 20;            // 1,048,576 entries per chunk
     private const int ChunkSize = 1 << ChunkBits;
     private const int ChunkMask = ChunkSize - 1;
-    private const ulong DataFlag = 1UL << 63;
-    private const ulong AddrMask = ~DataFlag;
+    private const int BitsPerWord = 64;
 
     public static string? PaddingComment(LinearLineKind kind) => kind switch
     {
@@ -27,7 +25,7 @@ public sealed class LinearIndex
     public const string UnreachableComment =
         "unreached decode candidate (no recovered control-flow path; may be inline data)";
 
-    private readonly List<ulong[]> _chunks = [];
+    private readonly List<(ulong[] Addresses, ulong[] Data)> _chunks = [];
     private readonly HashSet<long> _unreachableLines = [];
     private readonly HashSet<long> _pointerLines = [];
     private readonly Dictionary<long, int> _switchSelectorLines = [];
@@ -69,13 +67,11 @@ public sealed class LinearIndex
 
     public void Add(ulong va, LinearLineKind kind)
     {
-        if ((va & DataFlag) != 0)
-            throw new ArgumentOutOfRangeException(nameof(va), "Linear-index VAs must be below 2^63.");
         if (!Enum.IsDefined(kind)) throw new ArgumentOutOfRangeException(nameof(kind));
 
         if (_chunks.Count == 0 || _countInLast == ChunkSize)
         {
-            _chunks.Add(new ulong[ChunkSize]);
+            _chunks.Add((new ulong[ChunkSize], new ulong[ChunkSize / BitsPerWord]));
             _countInLast = 0;
         }
         if (kind == LinearLineKind.UnreachableDecode) _unreachableLines.Add(Count);
@@ -83,18 +79,23 @@ public sealed class LinearIndex
         if (kind == LinearLineKind.SwitchSelectorData) _switchSelectorLines.Add(Count, 1);
         if (kind == LinearLineKind.ObservedData) _observedDataLines.Add(Count, 1);
         if (kind == LinearLineKind.DispatchOperandData) _dispatchOperandLines.Add(Count);
-        _chunks[^1][_countInLast++] = kind is LinearLineKind.Data or LinearLineKind.PointerData or LinearLineKind.AlignmentPadding
-            or LinearLineKind.HandlerEntryPadding or LinearLineKind.SwitchSelectorData or LinearLineKind.ObservedData or LinearLineKind.DispatchOperandData
-            ? va | DataFlag : va;
+        var chunk = _chunks[^1];
+        int offset = _countInLast++;
+        chunk.Addresses[offset] = va;
+        if (kind is not (LinearLineKind.Code or LinearLineKind.UnreachableDecode))
+            chunk.Data[offset / BitsPerWord] |= 1UL << (offset % BitsPerWord);
         Count++;
     }
 
-    private ulong RawAt(long line) => _chunks[(int)(line >> ChunkBits)][(int)(line & ChunkMask)];
+    public ulong VaAt(long line) => line < 0 || line >= Count ? 0 :
+        _chunks[(int)(line >> ChunkBits)].Addresses[(int)(line & ChunkMask)];
 
-    public ulong VaAt(long line) => line < 0 || line >= Count ? 0 : RawAt(line) & AddrMask;
-
-    /// <summary>True if line <paramref name="line"/> is a data run (rendered as db/dd/dq/string) rather than an instruction.</summary>
-    public bool IsDataAt(long line) => line >= 0 && line < Count && (RawAt(line) & DataFlag) != 0;
+    public bool IsDataAt(long line)
+    {
+        if (line < 0 || line >= Count) return false;
+        int offset = (int)(line & ChunkMask);
+        return (_chunks[(int)(line >> ChunkBits)].Data[offset / BitsPerWord] & (1UL << (offset % BitsPerWord))) != 0;
+    }
 
     public bool IsPointerDataAt(long line) => _pointerLines.Contains(line);
 

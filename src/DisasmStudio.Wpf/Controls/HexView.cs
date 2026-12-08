@@ -74,9 +74,6 @@ public sealed class HexView : Grid
     private void NotifySelection() => SelectionChanged?.Invoke(_selCaret);
     private void NotifyNavigate(ulong addr) => NavigateRequested?.Invoke(addr);
 
-    /// <summary>The address of the current selection caret (the clicked byte), or 0 when nothing is selected.</summary>
-    private ulong SelectedVa => _hasSelection ? _selCaret : 0;
-
     /// <summary>When set (debugging), byte edits are written by VA through this hook (e.g. to process
     /// memory) instead of the file-offset patch path — which can't address a live 64-bit process.</summary>
     public Func<ulong, byte, bool>? WriteByteAt { get; set; }
@@ -110,11 +107,11 @@ public sealed class HexView : Grid
         var copyText = new MenuItem { Header = "Copy (text)" };
         copyText.Click += (_, _) => CopySelection(asText: true);
         var rename = new MenuItem { Header = "Rename…" };
-        rename.Click += (_, _) => { if (SelectedVa != 0) RenameRequested?.Invoke(SelectedVa); };
+        rename.Click += (_, _) => { if (_hasSelection) RenameRequested?.Invoke(_selCaret); };
         var comment = new MenuItem { Header = "Set comment…" };
-        comment.Click += (_, _) => { if (SelectedVa != 0) CommentRequested?.Invoke(SelectedVa); };
+        comment.Click += (_, _) => { if (_hasSelection) CommentRequested?.Invoke(_selCaret); };
         var bookmark = new MenuItem { Header = "Toggle bookmark" };
-        bookmark.Click += (_, _) => { if (SelectedVa != 0) BookmarkToggleRequested?.Invoke(SelectedVa); };
+        bookmark.Click += (_, _) => { if (_hasSelection) BookmarkToggleRequested?.Invoke(_selCaret); };
         var find = new MenuItem { Header = "Find…", InputGestureText = "Ctrl+F" };
         find.Click += (_, _) => FindRequested?.Invoke();
         var findNext = new MenuItem { Header = "Find next", InputGestureText = "F3" };
@@ -132,7 +129,7 @@ public sealed class HexView : Grid
         var menu = new ContextMenu();
         menu.Opened += (_, _) =>
             rename.IsEnabled = comment.IsEnabled = bookmark.IsEnabled =
-            memRead.IsEnabled = memWrite.IsEnabled = memRw.IsEnabled = SelectedVa != 0;
+            memRead.IsEnabled = memWrite.IsEnabled = memRw.IsEnabled = _hasSelection;
         menu.Items.Add(copyHex);
         menu.Items.Add(copyText);
         menu.Items.Add(new Separator());
@@ -281,10 +278,11 @@ public sealed class HexView : Grid
 
         // Resume from just outside the current selection so repeated searches step through matches: past its
         // end going forward, before its start going backward. With nothing selected, sweep from the near edge.
+        var origin = Selection;
         ulong start;
-        if (_hasSelection)
+        if (origin is { } range)
         {
-            var (lo, hi) = SelRange();
+            var (lo, hi) = range;
             start = forward
                 ? (hi + 1 < _image.MaxVa ? hi + 1 : _image.MinVa)
                 : (lo > _image.MinVa ? lo - 1 : _image.MaxVa - 1);
@@ -304,8 +302,8 @@ public sealed class HexView : Grid
         if (hit is null) return FindResult.NotFound;
 
         ulong matchLo = hit.Value;
-        ulong matchHi = matchLo + (ulong)_lastPattern.Length - 1;
-        bool wrapped = forward ? matchLo < start : matchLo > start;
+        ulong matchHi = matchLo + (ulong)pattern.Length - 1;
+        bool wrapped = origin is { } prior && (forward ? matchLo <= prior.Hi : matchLo >= prior.Lo);
         SelectRange(matchLo, matchHi);
         return wrapped ? FindResult.FoundWrapped : FindResult.Found;
     }

@@ -46,6 +46,7 @@ public sealed class MemoryMapStrip : FrameworkElement
         _rows = rows ?? [];
         _selected = -1;
         _hoverRow = -1;
+        ToolTip = null;
         InvalidateVisual();
     }
 
@@ -153,7 +154,12 @@ public sealed class MemoryMapStrip : FrameworkElement
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        int i = RowAt(e.GetPosition(this).Y);
+        UpdateHover(e.GetPosition(this).Y);
+    }
+
+    private void UpdateHover(double y)
+    {
+        int i = RowAt(y);
         if (i == _hoverRow) return;
         _hoverRow = i;
         ToolTip = i < 0 ? null : $"{_rows[i].Name}   {_rows[i].Start}-{_rows[i].End}   {_rows[i].Perms}".TrimEnd();

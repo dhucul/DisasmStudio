@@ -19,6 +19,7 @@ using DisasmStudio.Wpf.Controls;
 using DisasmStudio.Wpf.Services;
 using DisasmStudio.Core.Disasm.X86;
 using Xunit;
+using NativeDebug = DisasmStudio.Debug;
 
 [assembly: CollectionBehavior(DisableTestParallelization = true)]
 namespace DisasmStudio.Wpf.Tests;
@@ -27,6 +28,311 @@ public sealed class LifecycleTests
 {
     private static object? Field(object owner,string name) => owner.GetType().GetField(name,BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(owner);
     private static object? Call(object owner,string name,params object?[] args) => owner.GetType().GetMethod(name,BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(owner,args);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task HexSearchReportsCrossingTheImageBoundary(bool forward) => Sta.Run(async () =>
+    {
+        using var file = new TestImage([0xAA, 0x11, 0xAA]);
+        var hex = new HexView();
+        Assert.Equal(HexView.FindResult.NotFound, await hex.SearchAgain(forward));
+        Assert.Equal(HexView.FindResult.NoImage, await hex.Search([0xAA], null, forward));
+        hex.SetImage(file.Image);
+        ulong first = forward ? file.Image.MinVa : file.Image.MaxVa - 1;
+        ulong last = forward ? file.Image.MaxVa - 1 : file.Image.MinVa;
+        Assert.Equal(HexView.FindResult.Found, await hex.Search([0xAA], null, forward));
+        Assert.Equal((first, first), hex.Selection!.Value);
+        Assert.Equal(HexView.FindResult.Found, await hex.SearchAgain(forward));
+        Assert.Equal((last, last), hex.Selection!.Value);
+        Assert.Equal(HexView.FindResult.FoundWrapped, await hex.SearchAgain(forward));
+        Assert.Equal((first, first), hex.Selection!.Value);
+        Assert.Equal(HexView.FindResult.NotFound, await hex.Search([0xFF], null, forward));
+        Assert.Equal((first, first), hex.Selection!.Value);
+    });
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{\"Default\":null}")]
+    [InlineData("{\"Rules\":null}")]
+    [InlineData("{\"Rules\":[null]}")]
+    [InlineData("{\"Rules\":[{\"CodeLow\":0,\"CodeHigh\":4294967295},null]}")]
+    [InlineData("{")]
+    public void UnreadableExceptionPolicyRestoresUsableDefaults(string json)
+    {
+        using var fixture = new TestImage();
+        string path = Path.ChangeExtension(fixture.Path, ".json");
+        File.WriteAllText(path, json);
+        var filter = ExceptionStore.Load(path, out bool unreadable);
+        Assert.True(unreadable);
+        Assert.Equal((true, true), filter.Decide(7, true));
+        Assert.Equal((false, true), filter.Decide(0xE0434352, true));
+        Assert.Equal(json, File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void ExceptionPolicyUpgradePreservesUserRulesAndMissingFileIsFirstRun()
+    {
+        using var fixture = new TestImage();
+        string path = Path.ChangeExtension(fixture.Path, ".json");
+        var initial = ExceptionStore.Load(path, out bool unreadable);
+        Assert.False(unreadable);
+        Assert.Equal((false, true), initial.Decide(0xE0434352, true));
+        File.WriteAllText(path, """{"Rules":[{"CodeLow":3762504530,"CodeHigh":3762504530,"BreakFirstChance":true,"PassToProgram":false}]}""");
+        var upgraded = ExceptionStore.Load(path, out unreadable);
+        Assert.False(unreadable);
+        Assert.Equal((true, false), upgraded.Decide(0xE0434352, true));
+        Assert.Equal((false, false), upgraded.Decide(0x04242420, true));
+    }
+
+    [Theory]
+    [InlineData(true, 0UL)]
+    [InlineData(false, 2UL)]
+    public Task ProjectRestoresSavedNavigationAndSessionState(bool saveZero, ulong expectedVa) => Sta.Run(async () =>
+    {
+        using var file = new TestImage([0x90, 0xC3, 0x90, 0xC3]);
+        var project = new ProjectFile
+        {
+            BinaryPath = file.Path, Format = "Raw", RawBitness = 32, RawBaseVa = 0, RawEntryVa = 2,
+            BinarySha256 = ProjectFile.ComputeBinarySha256(file.Path), CurrentVa = 0,
+            Patches = [new(2, [0xCC])], Trace = [2], Markup = new Markup { Bookmarks = [0] },
+            Breakpoints = new() { [2] = new() }, JumpAssumptions = new() { [2] = true }
+        };
+        string path = Path.ChangeExtension(file.Path, ".dsproj");
+        project.Save(path);
+        if (!saveZero)
+        {
+            var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+            json.Remove("CurrentVa");
+            File.WriteAllText(path, json.ToJsonString());
+        }
+        var window = new MainWindow();
+        try
+        {
+            await (Task)Call(window, "LoadProject", path, false, null)!;
+            var nav = Assert.IsType<NavigationService>(Field(window, "_nav"));
+            Assert.Equal(expectedVa, nav.Current);
+            Assert.True(((IBinaryImage)Field(window, "_image")!).IsPatchedAt(2));
+            Assert.Contains(0UL, ((Markup)Field(window, "_markup")!).Bookmarks);
+            Assert.Contains(2UL, ((HashSet<ulong>)Field(window, "_coveredInstrs")!));
+            Assert.True(((Dictionary<ulong, bool>)Field(window, "_jumpAssume")!)[2]);
+            Assert.True(((System.Collections.IDictionary)Field(window, "_pendingBreakpoints")!).Contains(2UL));
+            Assert.Equal((byte)0x90, File.ReadAllBytes(file.Path)[2]);
+        }
+        finally { window.Close(); }
+    });
+
+    [Theory]
+    [InlineData("\"Markup\":{\"Names\":null}")]
+    [InlineData("\"Markup\":{\"Comments\":null}")]
+    [InlineData("\"Markup\":{\"Bookmarks\":null}")]
+    [InlineData("\"Markup\":{\"Functions\":null}")]
+    [InlineData("\"ManagedBreakpoints\":[null]")]
+    [InlineData("\"Breakpoints\":{\"0\":null}")]
+    public void ProjectRejectsUnrestorableSessionState(string field)
+    {
+        string json = "{\"Version\":11,\"BinaryPath\":\"fixture.bin\",\"Format\":\"Raw\"," + field + "}";
+        Assert.Throws<InvalidDataException>(() => ProjectFile.FromJson(json));
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("{\"Version\":0}")]
+    [InlineData("{\"Version\":12}")]
+    [InlineData("{\"Version\":\"11\"}")]
+    [InlineData("{\"Version\":1,\"BinaryPath\":\"file.bin\"}")]
+    public void InvalidProjectEnvelopeIsRejected(string json) =>
+        Assert.Throws<InvalidDataException>(() => ProjectFile.FromJson(json));
+
+    [Fact]
+    public Task CallGraphPreservesRootsAndStopsExpandingRecursiveEdges() => Sta.Run(() =>
+    {
+        // Two functions call one another. Each call is followed by a return.
+        using var file = new TestImage(Convert.FromHexString("E801000000C3E8F5FFFFFFC3"));
+        var result = AnalysisEngine.Analyze(file.Image);
+        var graph = CallGraph.Build(result);
+        var view = new CallGraphView();
+        var tree = (System.Windows.Controls.TreeView)Field(view, "_tree")!;
+        System.Windows.Controls.TreeViewItem Root() => Assert.IsType<System.Windows.Controls.TreeViewItem>(Assert.Single(tree.Items));
+        view.Attach(result, graph);
+        Assert.Equal(0x1000UL, Root().Tag);
+        var child = Assert.IsType<System.Windows.Controls.TreeViewItem>(Assert.Single(Root().Items));
+        Assert.Equal(0x1006UL, child.Tag);
+        Call(view, "Populate", child);
+        var recursion = Assert.IsType<System.Windows.Controls.TreeViewItem>(Assert.Single(child.Items));
+        Assert.Equal(0x1000UL, recursion.Tag);
+        Assert.Empty(recursion.Items);
+
+        view.SetRoot(0x1006);
+        view.Attach(result, graph);
+        Assert.Equal(0x1006UL, Root().Tag);
+        ((System.Windows.Controls.ComboBox)Field(view, "_mode")!).SelectedIndex = 1;
+        Assert.Equal(0x1000UL, ((System.Windows.Controls.TreeViewItem)Assert.Single(Root().Items)!).Tag);
+        view.NavigatedTo(0x1000);
+        Assert.Equal(0x1006UL, Root().Tag);
+        ((System.Windows.Controls.Primitives.ToggleButton)Field(view, "_follow")!).IsChecked = true;
+        view.NavigatedTo(0x1000);
+        Assert.Equal(0x1000UL, Root().Tag);
+        view.Clear();
+        Assert.Empty(tree.Items);
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task MemoryMapDropsHoverAndSelectionWhenRegionsChange() => Sta.Run(() =>
+    {
+        var strip = new MemoryMapStrip();
+        var code = new Section { Name = "text", StartVa = 32, VirtualSize = 32, FileSize = 32, FileOffset = 0, IsExecutable = true };
+        strip.SetRegions([new MemoryMapItem(0, 32), new MemoryMapItem(code, false)]);
+        strip.Measure(new Size(60, 40));
+        strip.Arrange(new Rect(0, 0, 60, 40));
+        Assert.Equal(0, Call(strip, "RowAt", 0.0));
+        Assert.Equal(1, Call(strip, "RowAt", 39.0));
+        Assert.Equal(-1, Call(strip, "RowAt", 40.0));
+        strip.SelectedIndex = 1;
+        Call(strip, "UpdateHover", 39.0);
+        Assert.Contains("text", Assert.IsType<string>(strip.ToolTip));
+        strip.SetRegions([]);
+        Assert.Null(strip.ToolTip);
+        Assert.Equal(-1, strip.SelectedIndex);
+        Assert.Equal(-1, Call(strip, "RowAt", 0.0));
+        return Task.CompletedTask;
+    });
+
+    [Theory]
+    [InlineData("utf-8", null)]
+    [InlineData("utf-16BE", 24)]
+    [InlineData("utf-16BE", null)]
+    [InlineData("utf-16", 23)]
+    [InlineData("utf-32", 24)]
+    public Task ResourceTextHonorsItsByteOrderMark(string name, int? type) => Sta.Run(() =>
+    {
+        var encoding = System.Text.Encoding.GetEncoding(name);
+        const string label = "Ω語";
+        byte[] data = [..encoding.GetPreamble(), ..encoding.GetBytes(label)];
+        Assert.Equal(label, PreviewText(data, (uint?)type));
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task BinaryResourceAndTruncatedStringTableShowTheirBytes() => Sta.Run(() =>
+    {
+        Assert.Contains("00 00 00 00", PreviewText(new byte[16], null));
+        Assert.Contains("03 00 41 00", PreviewText([3, 0, 65, 0], ResourceTree.RT_STRING));
+        Assert.Contains("01 00 41 00 FF", PreviewText([1, 0, 65, 0, 255], ResourceTree.RT_STRING));
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task ResourcePreviewReadsValidTextTablesAndVersionNumbers() => Sta.Run(() =>
+    {
+        Assert.Contains("Hi", PreviewText([0, 0, 2, 0, 72, 0, 105, 0], ResourceTree.RT_STRING));
+        Assert.Equal("(empty string table)", PreviewText(new byte[32], ResourceTree.RT_STRING));
+        Assert.Equal("abc", PreviewText([97, 0, 98, 0, 99, 0], null));
+        Assert.Equal("abc", PreviewText("abc"u8.ToArray(), null));
+        byte[] version = [0xBD, 4, 0xEF, 0xFE, 0, 0, 0, 0, 2, 0, 1, 0, 4, 0, 3, 0, 6, 0, 5, 0, 8, 0, 7, 0];
+        string preview = PreviewText(version, ResourceTree.RT_VERSION);
+        Assert.Contains("1.2.3.4", preview);
+        Assert.Contains("5.6.7.8", preview);
+        Assert.Contains("00000000", PreviewText([1, 2], ResourceTree.RT_VERSION));
+        Assert.Contains("00000000", PreviewText([1, 2], ResourceTree.RT_BITMAP));
+        Assert.Contains("00000000", PreviewText([1, 2], ResourceTree.RT_ICON));
+        return Task.CompletedTask;
+    });
+
+    private static string PreviewText(byte[] data, uint? type) =>
+        Assert.IsType<System.Windows.Controls.TextBox>(ResourcePreview.Build(data, type)).Text;
+
+    [Theory]
+    [InlineData(false, int.MaxValue)]
+    [InlineData(true, 1073741824)]
+    [InlineData(true, -1)]
+    public void StringEditorRejectsUnrepresentableByteCapacity(bool wide, int capacity)
+    {
+        Assert.False(StringEditCodec.TryValidate("x", capacity, wide, false, out var error));
+        Assert.False(string.IsNullOrEmpty(error));
+        Assert.False(StringEditCodec.TryEncode("x", capacity, wide, out var bytes, out _));
+        Assert.Empty(bytes);
+    }
+
+    [Theory]
+    [InlineData("A\t", false, false, "41090000")]
+    [InlineData("A\t", true, false, "4100090000000000")]
+    [InlineData("a\nb", false, true, "610A6200")]
+    [InlineData("", true, false, "0000000000000000")]
+    [InlineData("longer", false, false, null)]
+    [InlineData("\nabc", false, true, null)]
+    [InlineData("a\nb", true, false, null)]
+    [InlineData("a\0b", false, false, null)]
+    public void StringEditorRespectsAllocationAndScanAlphabet(string text, bool wide, bool lineBreaks, string? hex)
+    {
+        bool ok = StringEditCodec.TryEncode(text, 4, wide, lineBreaks, out var bytes, out var error);
+        Assert.Equal(hex is not null, ok);
+        Assert.Equal(hex ?? "", Convert.ToHexString(bytes));
+        Assert.Equal(ok, error.Length == 0);
+    }
+
+    [Fact]
+    public Task HexCommandsAcceptASelectionAtAddressZero() => Sta.Run(() =>
+    {
+        using var file = new TestImage();
+        using var zeroBased = RawImage.Load(file.Path, 0, 32);
+        var hex = new HexView();
+        hex.SetImage(zeroBased);
+        var menu = ((FrameworkElement)hex.Children[0]).ContextMenu!;
+        var actions = menu.Items.OfType<System.Windows.Controls.MenuItem>().Where(item =>
+            item.Header is "Rename…" or "Set comment…" or "Toggle bookmark").ToList();
+        Assert.Equal(3, actions.Count);
+        var addresses = new List<ulong>();
+        hex.RenameRequested += addresses.Add;
+        hex.CommentRequested += addresses.Add;
+        hex.BookmarkToggleRequested += addresses.Add;
+        void OpenMenu() => menu.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.ContextMenu.OpenedEvent));
+        void ClickActions()
+        {
+            foreach (var item in actions) item.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.MenuItem.ClickEvent));
+        }
+
+        OpenMenu();
+        Assert.All(actions, item => Assert.False(item.IsEnabled));
+        ClickActions();
+        Assert.Empty(addresses);
+        hex.GoTo(0, select: true);
+        OpenMenu();
+        Assert.All(actions, item => Assert.True(item.IsEnabled));
+        ClickActions();
+        Assert.Equal(new ulong[] { 0, 0, 0 }, addresses);
+        hex.SetImage(null);
+        OpenMenu();
+        Assert.All(actions, item => Assert.False(item.IsEnabled));
+        return Task.CompletedTask;
+    });
+
+    [Fact]
+    public Task ClearedInstructionSearchRejectsQueuedResults() => Sta.Run(async () =>
+    {
+        using var file = new TestImage();
+        var window = new MainWindow();
+        try
+        {
+            await Analyze(window, file.Image);
+            var query = (System.Windows.Controls.TextBox)window.FindName("FindInsnBox");
+            var header = (System.Windows.Controls.TextBlock)window.FindName("FindInsnHeader");
+            var results = (System.Windows.Controls.ListBox)window.FindName("FindInsnResults");
+            query.Text = "nop";
+            Call(window, "RunInstructionSearch");
+            query.Clear();
+            Call(window, "RunInstructionSearch");
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (Field(window, "_findInsnCts") is not null && DateTime.UtcNow < deadline) await Task.Delay(10);
+            Assert.Null(Field(window, "_findInsnCts"));
+            Assert.Equal("", header.Text);
+            Assert.Empty(results.Items);
+        }
+        finally { window.Close(); }
+    });
 
     [Fact]
     public Task CachedNavigationSupersedesPendingDecompilation() => Sta.Run(async () =>
@@ -117,6 +423,87 @@ public sealed class LifecycleTests
         Assert.False(File.Exists(Path.Combine(dir, "bad")));
         Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
     }
+
+    [Fact]
+    public async Task InspectionHoldsANativeStopUntilBothReadersFinish()
+    {
+        var engine = new NativeDebug.DebuggerEngine { StopAtLoaderBreakpoint = true };
+        var stops = System.Threading.Channels.Channel.CreateUnbounded<NativeDebug.StopInfo>();
+        var exit = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.Stopped += stop => stops.Writer.TryWrite(stop);
+        engine.StartFailed += failure => stops.Writer.TryComplete(new InvalidOperationException(failure.ToString()));
+        engine.Exited += code => { exit.TrySetResult(code); stops.Writer.TryComplete(); };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        try
+        {
+            Assert.Null(engine.TryAcquireInspection());
+            engine.Launch(Path.Combine(AppContext.BaseDirectory, "DisasmStudio.ManagedDbgHost.exe"), AppContext.BaseDirectory);
+            var stop = await stops.Reader.ReadAsync(timeout.Token);
+            long generation = engine.StopGeneration;
+            using (var outer = engine.TryAcquireInspection())
+            {
+                Assert.NotNull(outer);
+                using (var inner = engine.TryAcquireInspection())
+                {
+                    Assert.NotNull(inner);
+                    Assert.NotEqual(0UL, engine.GetRegisters(stop.ThreadId)!.Ip);
+                    Assert.Contains(engine.Threads, thread => thread.Id == stop.ThreadId);
+                    Assert.False(engine.TryResume(NativeDebug.ResumeMode.StepInto));
+                }
+                Assert.False(engine.TryResume(NativeDebug.ResumeMode.StepInto));
+            }
+            Assert.True(engine.TryResume(NativeDebug.ResumeMode.StepInto));
+            var stepped = await stops.Reader.ReadAsync(timeout.Token);
+            Assert.Equal(NativeDebug.StopReason.Step, stepped.Reason);
+            Assert.True(engine.StopGeneration > generation);
+            Assert.Equal(stop.ThreadId, stepped.ThreadId);
+            engine.Stopped += next => { if (next.Reason != NativeDebug.StopReason.ProcessExited) engine.Go(); };
+            engine.Go();
+            Assert.Equal(2, await exit.Task.WaitAsync(timeout.Token));
+        }
+        finally { engine.Stop(); Assert.True(engine.WaitForCompletion(5000)); }
+    }
+
+    [Fact]
+    public Task NativeSessionPublishesOneRunningTransitionPerStep() => Sta.Run(async () =>
+    {
+        string target = Path.Combine(AppContext.BaseDirectory, "DisasmStudio.ManagedDbgHost.exe");
+        using var image = PeImage.Load(target);
+        var session = new DebugSession(Dispatcher.CurrentDispatcher, AnalysisEngine.Analyze(image));
+        session.Engine.StopAtLoaderBreakpoint = true;
+        var stops = System.Threading.Channels.Channel.CreateUnbounded<NativeDebug.StopReason>();
+        var exit = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        int running = 0;
+        session.Running += () => running++;
+        session.Stopped += () => stops.Writer.TryWrite(session.LastReason);
+        session.StartFailed += failure => stops.Writer.TryComplete(new InvalidOperationException(failure.ToString()));
+        session.Exited += code => { exit.TrySetResult(code); stops.Writer.TryComplete(); };
+        try
+        {
+            session.Launch(target, AppContext.BaseDirectory);
+            await stops.Reader.ReadAsync(timeout.Token);
+            Assert.True(session.IsStopped);
+            Assert.NotNull(session.Registers);
+            using (var inspection = session.Engine.TryAcquireInspection())
+            {
+                Assert.NotNull(inspection);
+                session.StepInto();
+                Assert.True(session.IsStopped);
+                Assert.Equal(0, running);
+            }
+            session.StepInto();
+            Assert.False(session.IsStopped);
+            Assert.Equal(NativeDebug.StopReason.Step, await stops.Reader.ReadAsync(timeout.Token));
+            Assert.Equal(1, running);
+            Assert.True(session.IsStopped);
+            session.Stopped += session.Go;
+            session.Go();
+            Assert.Equal(2, await exit.Task.WaitAsync(timeout.Token));
+            Assert.False(session.IsStopped);
+        }
+        finally { session.Stop(); Assert.True(session.Engine.WaitForCompletion(5000)); }
+    });
 
     [Fact]
     public async Task NativeDebuggerCanContinueItsOwnFixtureAndReportExit()

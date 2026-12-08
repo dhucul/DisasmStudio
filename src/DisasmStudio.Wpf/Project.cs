@@ -27,7 +27,11 @@ public sealed record ProjectFile
     public int RawBitness { get; init; }         // raw blobs only
     public ulong RawEntryVa { get; init; }       // v3: raw/firmware entry point (0 ⇒ entry at base, legacy behaviour)
     public string? RawArch { get; init; }        // v4: raw ISA ("Arm"/"Thumb"/"Arm64"); null ⇒ x86/x64 by bitness (legacy)
-    public ulong CurrentVa { get; init; }        // navigation state
+    [JsonIgnore]
+    public ulong CurrentVa { get => SavedCurrentVa.GetValueOrDefault(); init => SavedCurrentVa = value; }
+
+    [JsonInclude, JsonPropertyName(nameof(CurrentVa)), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal ulong? SavedCurrentVa { get; private init; }
     public int CenterTab { get; init; }          // active center tab (Linear/Graph/Hex)
     public List<string>? LoadedSections { get; init; }   // v2: non-code sections folded into the listing
     public bool LoadHeader { get; init; }                // v2: PE header folded into the listing
@@ -74,6 +78,12 @@ public sealed record ProjectFile
             ?? throw new InvalidDataException("Not a valid DisasmStudio project file.");
         if (string.IsNullOrWhiteSpace(project.BinaryPath) || string.IsNullOrWhiteSpace(project.Format))
             throw new InvalidDataException("The project is missing its binary path or format.");
+        if (project.Markup is { } markup && (markup.Names is null || markup.Comments is null
+            || markup.Bookmarks is null || markup.Functions is null))
+            throw new InvalidDataException("Project markup contains a missing collection.");
+        if (project.ManagedBreakpoints?.Exists(bp => bp is null) == true
+            || project.Breakpoints?.Values.Any(bp => bp is null) == true)
+            throw new InvalidDataException("Project contains a missing breakpoint definition.");
         return project;
     }
 

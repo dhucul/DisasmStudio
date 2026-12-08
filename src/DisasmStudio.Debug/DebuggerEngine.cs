@@ -1835,9 +1835,7 @@ public sealed partial class DebuggerEngine
     /// breakpoint onto unrelated stack data when a function was reached by a jump rather than a call.</summary>
     public bool IsReturnAddress(ulong addr)
     {
-        if (addr == 0 || addr < 16 || !IsExecutable(addr)) return false;
-        var pre = ReadMemory(addr - 16, 16);
-        return pre.Length == 16 && EndsWithCall(pre, addr);
+        return addr != 0 && IsExecutable(addr) && CallStack.HasPrecedingCall(addr, Is32, ReadMemory);
     }
 
     private ulong FindReturnAddress(ulong sp)
@@ -1850,20 +1848,6 @@ public sealed partial class DebuggerEngine
             if (IsReturnAddress(v)) return v;
         }
         return 0;
-    }
-
-    private bool EndsWithCall(byte[] pre, ulong end)
-    {
-        // try decode positions so that an instruction ends exactly at `end` and is a call
-        for (int start = 1; start <= 7; start++)
-        {
-            var dec = Decoder.Create(Is32 ? 32 : 64, new ByteArrayCodeReader(pre, 16 - start, start));
-            dec.IP = end - (ulong)start;
-            dec.Decode(out var instr);
-            if (!instr.IsInvalid && instr.Length == start && instr.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
-                return true;
-        }
-        return false;
     }
 
     private string? ModulePath(ulong baseAddr)

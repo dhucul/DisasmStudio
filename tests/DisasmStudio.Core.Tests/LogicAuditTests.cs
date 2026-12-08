@@ -24,6 +24,78 @@ public sealed class LogicAuditTests : IDisposable
         string path = Path.Combine(_dir, Guid.NewGuid() + ".bin"); File.WriteAllBytes(path, bytes);
         return RawImage.Load(path, address, bits, address, arch, null);
     }
+    [Theory]
+    [InlineData("83F8027313", 2)]             // cmp eax,2; jae default
+    [InlineData("83F8027713", 3)]             // cmp eax,2; ja default
+    [InlineData("83F8007313", 0)]             // no unsigned index is below zero
+    [InlineData("83F902771383F8018BC1", 3)]   // EAX receives the checked ECX after an unrelated comparison
+    [InlineData("83F902731383F8018BC1", 2)]
+    public void SwitchUsesTheGuardOnTheValueReachingTheDispatch(string prefix, int count)
+    {
+        byte[] bytes = Enumerable.Repeat((byte)0xCC, 64).ToArray();
+        var code = Convert.FromHexString(prefix + "FF248530100000");
+        code.CopyTo(bytes, 0);
+        for (int i = 0; i < 4; i++)
+        {
+            bytes[24 + i] = 0xC3;
+            BitConverter.GetBytes(0x1018 + i).CopyTo(bytes, 48 + i * 4);
+        }
+        using var image = Image(bytes, 32, arch: Architecture.X86);
+        var result = AnalysisEngine.Analyze(image);
+        var site = 0x1000UL + (ulong)prefix.Length / 2;
+        Assert.Equal(Enumerable.Range(0, count).Select(i => 0x1018UL + (uint)i),
+            result.JumpTables.GetValueOrDefault(site) ?? []);
+    }
+
+    [Fact]
+    public void SwitchRecoveryAcceptsAnEmptyListing()
+    {
+        // VA zero is also the listing's sentinel for an invalid row.
+        byte[] bytes = Convert.FromHexString("FF248510000000C3C3CCCCCCCCCCCCCC0700000008000000");
+        using var image = Image(bytes, 32, 0, Architecture.X86);
+        Assert.False(JumpTableRecovery.TryRecover(image, new LinearIndex(), new Disassembler(image),
+            image.EntryVa, out var targets));
+        Assert.Empty(targets);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RelativeSwitchRequiresTheComputedDestinationAtTheJump(bool overwrite)
+    {
+        byte[] bytes = Enumerable.Repeat((byte)0xCC, 80).ToArray();
+        // RBX = table base; RAX = signed table[RCX]; RAX += RBX.
+        Convert.FromHexString("488D1D390000004863048B4801D8").CopyTo(bytes, 0);
+        int jump = 14;
+        if (overwrite) { bytes[jump++] = 0x31; bytes[jump++] = 0xC0; }  // xor eax,eax
+        bytes[jump] = 0xFF; bytes[jump + 1] = 0xE0;
+        bytes[32] = bytes[33] = 0xC3;
+        BitConverter.GetBytes(-32).CopyTo(bytes, 64);
+        BitConverter.GetBytes(-31).CopyTo(bytes, 68);
+        using var image = Image(bytes);
+        var linear = new LinearIndex();
+        foreach (int offset in new[] { 0, 7, 11, 14 }) linear.Add(image.EntryVa + (uint)offset);
+        if (overwrite) linear.Add(image.EntryVa + (uint)jump);
+        bool recovered = JumpTableRecovery.TryRecover(image, linear, new Disassembler(image),
+            image.EntryVa + (uint)jump, out var targets);
+        Assert.Equal(!overwrite, recovered);
+        Assert.Equal(overwrite ? Array.Empty<ulong>() : new ulong[] { 0x1020, 0x1021 }, targets);
+    }
+
+    [Fact]
+    public void KernelAddressSurvivesAnalysisAndListingRepair()
+    {
+        const ulong address = 0xFFFF800000001000;
+        using var image = Image([0x90, 0xC3, 0xCC, 0xCC], address: address);
+        var result = AnalysisEngine.Analyze(image);
+        var repaired = result.Linear.CloneWithRegion(address, address + 1, [address]);
+        Assert.Equal(address, repaired.VaAt(0));
+        Assert.True(repaired.IsReachableCodeAt(0));
+        Assert.Equal(address + 1, repaired.VaAt(1));
+        Assert.Equal(address + 2, repaired.VaAt(repaired.IndexOf(address + 2)));
+        Assert.True(repaired.IsDataAt(repaired.IndexOf(address + 2)));
+    }
+
     private static RegExpr R(Register r) => new(X86Model.FromRegister(r));
     private static LiftedFunction Function(params Stmt[] statements)
     {

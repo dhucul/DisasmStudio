@@ -22,6 +22,17 @@ public sealed class XrefDatabase
         _sortedKeys = null;
     }
 
+    internal bool RemoveTo(ulong target, Predicate<Xref> matches)
+    {
+        if (!_toTarget.TryGetValue(target, out var refs) || refs.RemoveAll(matches) == 0) return false;
+        if (refs.Count == 0)
+        {
+            _toTarget.Remove(target);
+            _sortedKeys = null;
+        }
+        return true;
+    }
+
     internal void RemoveFrom(Predicate<ulong> isSource)
     {
         var empty = new List<ulong>();

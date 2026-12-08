@@ -444,7 +444,7 @@ public static class AnalysisEngine
         }
         var observedData = ObservedDataRanges(code, observedAccesses, xrefs, token);
         var linear = BuildClassifiedIndex(image, code, stringByVa, options, fields, dispatchOperands.Order().ToArray(), relocatedData, selectors,
-            fixups, comments, xrefs, observations, observedData, token);
+            fixups, comments, names, xrefs, observations, observedData, token);
         foreach (ulong address in observations.Keys)
             comments[address] = comments.TryGetValue(address, out string? comment)
                 ? $"{comment} · Observed in execution trace" : "Observed in execution trace";
@@ -565,7 +565,7 @@ public static class AnalysisEngine
         IReadOnlyDictionary<ulong, FoundString> stringByVa, AnalysisOptions options,
         (ulong Va, int Size)[] fields, ulong[] dispatchOperands, EmbeddedPointerTables pointerTables,
         JumpTableRecovery.SelectorTable[] selectors, HashSet<ulong>? fixups,
-        Dictionary<ulong, string> comments, XrefDatabase xrefs,
+        Dictionary<ulong, string> comments, Dictionary<ulong, string> names, XrefDatabase xrefs,
         IReadOnlyDictionary<ulong, (int Length, ulong? Source)> observations,
         IReadOnlyList<(ulong Start, ulong End)> observedData, CancellationToken token)
     {
@@ -589,6 +589,8 @@ public static class AnalysisEngine
             if (regions[i].End > regions[i + 1].Start)
                 regions[i] = (regions[i].Start, regions[i + 1].Start, regions[i].IsCode);
 
+        Predicate<Xref> interiorSweepBranch = x => x.Kind is XrefKind.Jump or XrefKind.CondJump
+            && code.IsCode(x.From) && !code.IsInstructionStart(x.From);
         int selectorIndex = 0, observedDataIndex = 0, dispatchOperandIndex = 0;
         foreach (var (start, end, isCode) in regions)
         {
@@ -614,6 +616,8 @@ public static class AnalysisEngine
                         if (image.Bitness == 32 && ins.Mnemonic == Mnemonic.Nop && ins.Length == 1
                             && va >= coveredUntil && end - va > 2 && code.IsInstructionStart(va + 2)
                             && !observations.ContainsKey(va) && !observations.ContainsKey(va + 1)
+                            && code.TransferSource(va) is null
+                            && !xrefs.To(va).Any(x => x.Kind != XrefKind.Data && code.IsInstructionStart(x.From))
                             && !xrefs.To(va + 1).Any(x => x.Kind != XrefKind.Data)
                             && X86AlignmentPadding.IsExceptionHandlerEntry(image, dis, va))
                         {
@@ -722,6 +726,13 @@ public static class AnalysisEngine
                 {
                     int length = (int)Math.Min(16UL, gapEnd - va);
                     index.AddPadding(va, length);
+                    // A linear sweep can read an operand byte as a branch opcode and create a label inside padding.
+                    // A separately reached overlapping instruction has its own start and retains its references.
+                    for (ulong target = va; target < va + (ulong)length; target++)
+                        if (xrefs.RemoveTo(target, interiorSweepBranch) && xrefs.To(target).Count == 0
+                            && names.TryGetValue(target, out var label) && label == $"loc_{target:X}"
+                            && !image.Symbols.Any(symbol => symbol.Va == target))
+                            names.Remove(target);
                     va += (ulong)length;
                 }
                 if (token.IsCancellationRequested) return index;

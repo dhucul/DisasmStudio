@@ -132,7 +132,12 @@ public sealed class DebugSession
             // Keyed on who resumed, not merely on a hunt existing: a hunt stays armed across a Pause, and the
             // user's own Continue from there must still drive the normal running/stopped UI transitions.
             if (_oep is not null && _oepResumePending) { IsStopped = false; return; }
-            _ui.BeginInvoke(() => { IsStopped = false; Running?.Invoke(); });
+            _ui.BeginInvoke(() =>
+            {
+                if (!IsStopped) return; // A UI-issued resume already published the transition.
+                IsStopped = false;
+                Running?.Invoke();
+            });
         };
         Engine.StartFailed += failure => _ui.BeginInvoke(() => StartFailed?.Invoke(failure));
         // Raised on the debug-loop thread while the process still exists, so an in-flight hunt can re-query the

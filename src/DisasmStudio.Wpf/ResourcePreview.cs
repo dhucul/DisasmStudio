@@ -138,24 +138,40 @@ internal static class ResourcePreview
 
     // ---- text-ish previews ----
 
-    private static string DecodeText(byte[] b)
+    private static Encoding? BomEncoding(ReadOnlySpan<byte> bytes)
     {
-        if (b.Length >= 2 && b[0] == 0xFF && b[1] == 0xFE) return Encoding.Unicode.GetString(b, 2, b.Length - 2);
-        if (b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) return Encoding.UTF8.GetString(b, 3, b.Length - 3);
-        int sample = Math.Min(b.Length, 512), zeros = 0;
-        for (int i = 1; i < sample; i += 2) if (b[i] == 0) zeros++;
-        return sample > 0 && zeros > sample / 4 ? Encoding.Unicode.GetString(b) : Encoding.UTF8.GetString(b);
+        // Check UTF-32 first: its little-endian signature begins with the UTF-16LE signature.
+        if (bytes.StartsWith(Encoding.UTF32.Preamble)) return Encoding.UTF32;
+        if (bytes.StartsWith(new byte[] { 0, 0, 0xFE, 0xFF })) return new UTF32Encoding(true, true);
+        if (bytes.StartsWith(Encoding.Unicode.Preamble)) return Encoding.Unicode;
+        if (bytes.StartsWith(Encoding.BigEndianUnicode.Preamble)) return Encoding.BigEndianUnicode;
+        return bytes.StartsWith(Encoding.UTF8.Preamble) ? Encoding.UTF8 : null;
     }
 
-    private static bool LooksTextual(byte[] b)
+    private static string DecodeText(byte[] bytes)
     {
-        if (b.Length == 0) return false;
-        int sample = Math.Min(b.Length, 256), printable = 0;
+        if (BomEncoding(bytes) is { } encoding)
+            return encoding.GetString(bytes.AsSpan(encoding.Preamble.Length));
+        return LooksWide(bytes) ? Encoding.Unicode.GetString(bytes) : Encoding.UTF8.GetString(bytes);
+    }
+
+    private static bool LooksWide(byte[] bytes)
+    {
+        int sample = Math.Min(bytes.Length, 512), textPairs = 0;
+        for (int i = 0; i + 1 < sample; i += 2)
+            if (bytes[i + 1] == 0 && IsTextByte(bytes[i])) textPairs++;
+        return textPairs > sample / 4;
+    }
+
+    private static bool IsTextByte(byte value) => value is >= 0x20 and < 0x7F or 9 or 10 or 13;
+
+    private static bool LooksTextual(byte[] bytes)
+    {
+        if (bytes.Length == 0) return false;
+        if (BomEncoding(bytes) is not null || LooksWide(bytes)) return true;
+        int sample = Math.Min(bytes.Length, 256), printable = 0;
         for (int i = 0; i < sample; i++)
-        {
-            byte c = b[i];
-            if (c is >= 0x20 and < 0x7F or (byte)'\t' or (byte)'\n' or (byte)'\r' or 0) printable++;
-        }
+            if (IsTextByte(bytes[i])) printable++;
         return printable >= sample * 0.85;
     }
 
@@ -184,11 +200,12 @@ internal static class ResourcePreview
             int len = b[i] | (b[i + 1] << 8);
             i += 2; n++;
             if (len <= 0) continue;
-            int bytes = Math.Min(len * 2, b.Length - i);
-            if (bytes <= 0) break;
+            int bytes = len * 2;
+            if (bytes > b.Length - i) return HexDump(b);
             sb.AppendLine(Encoding.Unicode.GetString(b, i, bytes));
             i += bytes;
         }
+        if (i < b.Length && n < 16) return HexDump(b); // partial length field
         return sb.Length == 0 ? "(empty string table)" : sb.ToString();
     }
 

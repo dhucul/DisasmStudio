@@ -33,7 +33,7 @@ internal static class StringEditCodec
         string text, int capacityChars, bool wide, bool allowLineBreaks, out string error)
     {
         error = "";
-        if (capacityChars < 0)
+        if (capacityChars < 0 || capacityChars > Array.MaxLength / (wide ? 2 : 1))
         {
             error = "The string has an invalid capacity.";
             return false;

@@ -84,7 +84,9 @@ public sealed class ConditionExpr
         public override ulong Eval(EvalContext c)
         {
             int sz = size < 0 ? (c.Regs.Is32 ? 4 : 8) : size;
-            return c.ReadMem(addr.Eval(c), sz) ?? 0;
+            ulong address = addr.Eval(c);
+            // The arithmetic expression has a 64-bit value, but the pointer belongs to the target.
+            return c.ReadMem(c.Regs.Is32 ? unchecked((uint)address) : address, sz) ?? 0;
         }
         private readonly Node addr = addr;
         private readonly int size = size;

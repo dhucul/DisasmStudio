@@ -7,9 +7,27 @@ namespace DisasmStudio.Debug;
 /// what it points to — a known symbol (<c>module.func</c> / <c>name</c>), a string, or a pointer to one
 /// of those (rendered as a single hop). Used by the registers, stack and memory-dump panels.
 /// </summary>
-public sealed class DereferenceResolver(DebuggerEngine eng, IReadOnlyDictionary<ulong, string> names, IReadOnlyList<ModuleInfo> modules)
+public sealed class DereferenceResolver
 {
-    private readonly int _ptr = eng.Is32 ? 4 : 8;
+    private const int PreviewChars = 48;
+    private readonly int _ptr;
+    private readonly Func<ulong, int, byte[]> _readMemory;
+    private readonly Func<ulong, bool> _isExecutable;
+    private readonly IReadOnlyDictionary<ulong, string> _names;
+    private readonly IReadOnlyList<ModuleInfo> _modules;
+
+    public DereferenceResolver(DebuggerEngine eng, IReadOnlyDictionary<ulong, string> names, IReadOnlyList<ModuleInfo> modules)
+        : this(eng.Is32, eng.ReadMemory, eng.IsExecutable, names, modules) { }
+
+    internal DereferenceResolver(bool is32, Func<ulong, int, byte[]> readMemory, Func<ulong, bool> isExecutable,
+        IReadOnlyDictionary<ulong, string> names, IReadOnlyList<ModuleInfo> modules)
+    {
+        _ptr = is32 ? 4 : 8;
+        _readMemory = readMemory;
+        _isExecutable = isExecutable;
+        _names = names;
+        _modules = modules;
+    }
 
     public string Describe(ulong value)
     {
@@ -26,36 +44,36 @@ public sealed class DereferenceResolver(DebuggerEngine eng, IReadOnlyDictionary<
 
     private string? SymbolFor(ulong a)
     {
-        if (names.TryGetValue(a, out var n)) return n;
+        if (_names.TryGetValue(a, out var n)) return n;
         ModuleInfo? best = null;
-        foreach (var m in modules) if (m.Base <= a && (best is null || m.Base > best.Base)) best = m;
-        if (best is not null && eng.IsExecutable(a)) return $"{best.Name}+0x{a - best.Base:X}";
+        foreach (var m in _modules) if (m.Base <= a && (best is null || m.Base > best.Base)) best = m;
+        if (best is not null && _isExecutable(a)) return $"{best.Name}+0x{a - best.Base:X}";
         return null;
     }
 
     private ulong? ReadPtr(ulong a)
     {
-        var b = eng.ReadMemory(a, _ptr);
+        var b = _readMemory(a, _ptr);
         if (b.Length < _ptr) return null;
         return _ptr == 8 ? BitConverter.ToUInt64(b, 0) : BitConverter.ToUInt32(b, 0);
     }
 
     private string? TryString(ulong a)
     {
-        var b = eng.ReadMemory(a, 64);
-        if (b.Length < 8) return null;
+        // Read one extra UTF-16 code unit so the truncation marker reflects a real extra character.
+        var b = _readMemory(a, 2 * (PreviewChars + 1));
+        if (b.Length < 4) return null;
 
         int len = 0;
         while (len < b.Length && b[len] is >= 0x20 and < 0x7F) len++;
-        if (len >= 4) return Quote(Encoding.ASCII.GetString(b, 0, Math.Min(len, 48)), len > 48, wide: false);
+        if (len >= 4) return Quote(Encoding.ASCII.GetString(b, 0, Math.Min(len, PreviewChars)), len > PreviewChars, wide: false);
 
         int wl = 0;
         while (wl + 1 < b.Length && b[wl + 1] == 0 && b[wl] is >= 0x20 and < 0x7F) wl += 2;
         if (wl >= 8)
         {
-            var sb = new StringBuilder();
-            for (int i = 0; i < wl && i < 96; i += 2) sb.Append((char)b[i]);
-            return Quote(sb.ToString(), wl > 96, wide: true);
+            int previewBytes = 2 * PreviewChars;
+            return Quote(Encoding.Unicode.GetString(b, 0, Math.Min(wl, previewBytes)), wl > previewBytes, wide: true);
         }
         return null;
     }

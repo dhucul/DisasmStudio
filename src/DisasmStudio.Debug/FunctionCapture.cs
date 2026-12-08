@@ -51,6 +51,7 @@ public sealed class FunctionCapture
     private readonly Func<ulong, bool>? _isCodeStart;       // gate: only arm 0xCC where a real code instruction starts
     private readonly Func<ulong, bool>? _isReachable;       // gate (large images only): function is a real call target / symbol
     private readonly object _logLock = new();               // serialize log writes (engine) vs flush (UI)
+    private bool _previousPassFirstChance;
     private StreamWriter? _log;
     private string? _logBase, _logExt;     // "<dir>\<name>" and ".ext" for numbered parts
     private int _logPart;                  // current part number (1-based)
@@ -154,29 +155,42 @@ public sealed class FunctionCapture
         // Split the capture into numbered, editor-friendly parts ("<name>.001<ext>", ".002<ext>", …) instead
         // of one ever-growing file — so any editor can open a piece without choking. Each part rolls at
         // MaxPartBytes. The chosen path supplies the directory, base name and extension.
-        try
+        lock (_logLock)
         {
-            string dir = Path.GetDirectoryName(path) ?? "";
-            _logExt = Path.GetExtension(path);                       // includes the dot, e.g. ".txt"
-            _logBase = Path.Combine(dir, Path.GetFileNameWithoutExtension(path));
-            _logPart = 0;
-            lock (_logLock) OpenNextPart();
+            try
+            {
+                string dir = Path.GetDirectoryName(path) ?? "";
+                _logBase = Path.Combine(dir, Path.GetFileNameWithoutExtension(path));
+                _logExt = Path.GetExtension(path);
+                _logPart = 0;
+                OpenNextPart();
+            }
+            catch (ArgumentException) { CloseLogPart(); }
         }
-        catch { _log = null; }
     }
 
-    /// <summary>Path of the part currently being written (for status), or null when no log is set.</summary>
-    public string? CurrentLogPart => _logBase is null ? null : $"{_logBase}.{_logPart:D3}{_logExt}";
+    /// <summary>Path of the open log part, or null when no writer is open.</summary>
+    public string? CurrentLogPart
+    {
+        get { lock (_logLock) return _log is null ? null : PartPath; }
+    }
+
+    private string PartPath => $"{_logBase}.{_logPart:D3}{_logExt}";
+
+    private void CloseLogPart()
+    {
+        try { _log?.Dispose(); } catch (IOException) { /* best effort on a failed log device */ }
+        finally { _log = null; }
+    }
 
     /// <summary>Close the current part and open the next. Must be called holding <c>_logLock</c>.</summary>
     private void OpenNextPart()
     {
-        try { _log?.Flush(); _log?.Dispose(); } catch { }
-        _log = null;
+        CloseLogPart();
         _logPart++;
         _partBytes = 0;
         // Buffered (no per-line flush) for speed; flushed on FlushLog / StopCapture. 64 KiB buffer.
-        try { _log = new StreamWriter(CurrentLogPart!, append: false, Encoding.UTF8, 1 << 16) { AutoFlush = false }; }
+        try { _log = new StreamWriter(PartPath, append: false, Encoding.UTF8, 1 << 16) { AutoFlush = false }; }
         catch { _log = null; }
     }
 
@@ -221,9 +235,8 @@ public sealed class FunctionCapture
             _entries.UnionWith(armed);
             _ownedEntries.UnionWith(armed);
             ArmedCount = _entries.Count;
+            Activate();
         }
-        _eng.PassFirstChanceExceptions = true;          // don't stop on the program's own exceptions
-        Active = true;
     }
 
     /// <summary>Capture a single function.</summary>
@@ -245,9 +258,15 @@ public sealed class FunctionCapture
                 }
                 ArmedCount = _entries.Count;
             }
-            Active = true;
+            Activate();
         }
+    }
+
+    private void Activate()
+    {
+        if (!Active) _previousPassFirstChance = _eng.PassFirstChanceExceptions;
         _eng.PassFirstChanceExceptions = true;
+        Active = true;
     }
 
     /// <summary>Mark capture for teardown on the upcoming Pause stop, when the debuggee is frozen and
@@ -262,14 +281,14 @@ public sealed class FunctionCapture
     {
         lock (_lock)
         {
+            if (Active) _eng.PassFirstChanceExceptions = _previousPassFirstChance;
             Active = false; Draining = false;
             foreach (var va in _ownedEntries) { try { _eng.RemoveBreakpoint(va); } catch { } }
             foreach (var va in _retBps) { try { _eng.RemoveBreakpoint(va); } catch { } }
             _entries.Clear(); _ownedEntries.Clear(); _sharedEntries.Clear();
             _retBps.Clear(); _pending.Clear(); _depthByTid.Clear();
         }
-        _eng.PassFirstChanceExceptions = false;   // restore normal stop-on-exception behavior
-        lock (_logLock) { try { _log?.Flush(); _log?.Dispose(); } catch { } _log = null; }
+        lock (_logLock) CloseLogPart();
     }
 
     /// <summary>

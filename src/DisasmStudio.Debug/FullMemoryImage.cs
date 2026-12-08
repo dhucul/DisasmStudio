@@ -28,7 +28,7 @@ public sealed class FullMemoryImage(DebuggerEngine eng) : IBinaryImage
     public IReadOnlyDictionary<ulong, ImportEntry> ImportsByIatVa => NoImports;
     public int BackingLength => 0;
     public ulong MinVa => 0;
-    public ulong MaxVa => eng.Is32 ? 0xFFFF_FFFFUL : 0x0000_7FFF_FFFF_FFFFUL;
+    public ulong MaxVa => eng.Is32 ? 0x1_0000_0000UL : 0x0000_8000_0000_0000UL;
 
     public byte ReadByteAtOffset(int offset) => 0;
     public void Patch(int offset, ReadOnlySpan<byte> bytes) { }

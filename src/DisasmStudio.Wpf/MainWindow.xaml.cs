@@ -77,7 +77,7 @@ public partial class MainWindow : Window
 
     private void RetireImage(IBinaryImage image, Task analysis)
     {
-        var readers = _activeExports.Append(analysis).Append(_managedLoad).ToArray();
+        var readers = _activeExports.Concat(_activeInstructionScans).Append(analysis).Append(_managedLoad).ToArray();
         _ = Task.WhenAll(readers).ContinueWith(completed =>
         {
             _ = completed.Exception;
@@ -222,6 +222,7 @@ public partial class MainWindow : Window
     private const int MaxSearchRows = 500;              // cap the rendered result list; the header notes when a query matched more
     private const int MaxInsnMatches = 2000;            // cap the Find-instruction result list; the header notes when it stopped early
     private CancellationTokenSource? _findInsnCts;      // cancels an in-flight instruction scan when a newer search starts
+    private readonly HashSet<Task> _activeInstructionScans = [];
     private List<InsnMatchItem> _findResults = [];      // current Find-tab match rows (for live hit marking)
     private readonly HashSet<ulong> _pendingCoveragePoints = [];   // static VAs to hit-trace; armed with coverage bps on each Run
     private bool _findTraceArmed;                       // coverage bps for the Find matches are currently live on the engine
@@ -3466,7 +3467,9 @@ public partial class MainWindow : Window
                 "Open project failed", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        var outcome = await StartAnalysis(image, proj.CurrentVa != 0 ? proj.CurrentVa : null, proj.CenterTab,
+        // Older projects used zero as a placeholder, but zero is also a valid mapped firmware address.
+        ulong? savedVa = proj.SavedCurrentVa == 0 && !image.IsMappedVa(0) ? null : proj.SavedCurrentVa;
+        var outcome = await StartAnalysis(image, savedVa, proj.CenterTab,
             freshMarkup: markup, freshOptions: options, documentGeneration: load.Generation);
         // The fresh analysis wiped the cross-run breakpoint / trace / jump-toggle sets (they belonged to the old
         // file); re-arm them from the project now that the new result exists.
@@ -3966,6 +3969,7 @@ public partial class MainWindow : Window
             _coveredInstrs.Clear(); StopCoverageTimer();
             if (CoverageToggle is not null) { CoverageToggle.IsChecked = false; CoverageToggle.IsEnabled = false; ClearCoverageBtn.IsEnabled = false; }
             // The hit-trace set belongs to the old file's addresses — drop it and clear the Find list.
+            _findInsnCts?.Cancel();
             _pendingCoveragePoints.Clear(); _findTraceArmed = false; _findResults = []; _findHitsOnly = false; _findShownHits = 0;
             if (FindInsnResults is not null) { FindInsnResults.ItemsSource = null; FindInsnHeader.Text = ""; }
             if (FindTraceBtn is not null) FindTraceBtn.IsEnabled = false;
@@ -4738,21 +4742,25 @@ public partial class MainWindow : Window
     /// off the UI thread and list the matches; clicking one navigates to it. Cancels any in-flight scan.</summary>
     private async void RunInstructionSearch()
     {
+        _findInsnCts?.Cancel();
         if (_result is null) { FindInsnResults.ItemsSource = null; _findResults = []; FindTraceBtn.IsEnabled = false; FindHitsOnly.IsEnabled = false; FindHitsOnly.IsChecked = false; _findHitsOnly = false; FindInsnHeader.Text = "Load a file first"; return; }
         string q = FindInsnBox.Text.Trim();
         if (q.Length == 0) { FindInsnResults.ItemsSource = null; _findResults = []; FindTraceBtn.IsEnabled = false; FindHitsOnly.IsEnabled = false; FindHitsOnly.IsChecked = false; _findHitsOnly = false; FindInsnHeader.Text = ""; return; }
 
-        _findInsnCts?.Cancel();
         var cts = _findInsnCts = new CancellationTokenSource();
         var ct = cts.Token;
         FindInsnHeader.Text = "searching…";
 
         string needle = Norm(q);
         var r = _result;
+        bool IsCurrent() => !ct.IsCancellationRequested && ReferenceEquals(_result, r)
+            && ReferenceEquals(_findInsnCts, cts) && FindInsnBox.Text.Trim() == q;
+        var scan = Task.Run(() => ScanInstructions(r, needle, ct), ct);
+        _activeInstructionScans.Add(scan);
         try
         {
-            var (rows, capped) = await Task.Run(() => ScanInstructions(r, needle, ct), ct);
-            if (ct.IsCancellationRequested) return;
+            var (rows, capped) = await scan;
+            if (!IsCurrent()) return;
             _findResults = rows;
             _findHitsOnly = false; FindHitsOnly.IsChecked = false; _findShownHits = 0;   // fresh results: show all
             FindInsnResults.ItemsSource = rows;
@@ -4767,12 +4775,18 @@ public partial class MainWindow : Window
         catch (OperationCanceledException) { /* superseded by a newer search */ }
         catch (Exception ex)
         {
+            if (!IsCurrent()) return;
             FindInsnHeader.Text = "search failed";
             StatusText.Text = ex.Message;
         }
         finally
         {
-            if (ReferenceEquals(_findInsnCts, cts)) _findInsnCts = null;
+            _activeInstructionScans.Remove(scan);
+            if (ReferenceEquals(_findInsnCts, cts))
+            {
+                _findInsnCts = null;
+                if (FindInsnHeader.Text == "searching…") FindInsnHeader.Text = "";
+            }
             cts.Dispose();
         }
     }
@@ -4791,12 +4805,12 @@ public partial class MainWindow : Window
             // churn triggers continuous collections, and a GC pause suspends every thread including the UI, so
             // the window reports "Not Responding" even though the scan itself is on a background thread.
             char[] norm = new char[256];
-            long count = r.Linear.Count;
-            for (long i = 0; i < count; i++)
+            var linear = r.Linear;
+            for (long i = 0; i < linear.Count; i++)
             {
                 if ((i & 0xFFFF) == 0) ct.ThrowIfCancellationRequested();
-                if (r.Linear.IsDataAt(i)) continue;                       // instructions only
-                ulong va = r.Linear.VaAt(i);
+                if (linear.IsDataAt(i)) continue;                       // instructions only
+                ulong va = linear.VaAt(i);
                 var toks = dis.Format(va);                                // reused buffer — consume before the next Format
                 if (toks.Count == 0) continue;
 

@@ -34,20 +34,21 @@ public static class JumpTableRecovery
             if (token.IsCancellationRequested) yield break;
             if (!code.IsInstructionStart(site) || !dis.TryDecodeAt(site, out var jump)
                 || jump.Op0Kind != OpKind.Memory || jump.MemorySize.Bytes != 4 || jump.MemoryIndexScale != 4 || !IsAbsoluteIndexed(jump)
-                || !Previous(site, Mnemonic.Movzx, out var load) || load.Op0Register != jump.MemoryIndex
+                || !SelectorLoad(site, jump.MemoryIndex, out var load, out ulong loadStart)
                 || load.Op1Kind != OpKind.Memory || load.MemorySize.Bytes != 1
                 || load.SegmentPrefix is not (Register.None or Register.DS)
-                || !Previous(load.IP, Mnemonic.Ja, out var guard)
-                || guard.NearBranchTarget >= load.IP && guard.NearBranchTarget < jump.NextIP
+                || !(Previous(loadStart, Mnemonic.Ja, out var guard) || Previous(loadStart, Mnemonic.Jae, out guard))
+                || guard.NearBranchTarget >= loadStart && guard.NearBranchTarget < jump.NextIP
                 || !Previous(guard.IP, Mnemonic.Cmp, out var cmp) || cmp.Op0Register == Register.None
-                || !IsImm(cmp.Op1Kind) || cmp.GetImmediate(1) >= MaxEntries) continue;
+                || !IsImm(cmp.Op1Kind)) continue;
 
             // The byte lookup may encode the register as a ModR/M base or a SIB index.
             bool usesIndex = load.MemoryBase == Register.None && load.MemoryIndex == cmp.Op0Register && load.MemoryIndexScale == 1;
             bool usesBase = load.MemoryBase == cmp.Op0Register && load.MemoryIndex == Register.None;
-            if (!usesIndex && !usesBase) continue;
+            if (!usesIndex && !usesBase || loadStart != load.IP && cmp.Op0Register == jump.MemoryIndex) continue;
 
-            int count = (int)cmp.GetImmediate(1) + 1;
+            int count = GuardCount(cmp.GetImmediate(1), guard.Mnemonic);
+            if (count <= 0) continue;
             ulong begin = load.MemoryDisplacement64;
             ulong end = begin + (ulong)count;
             if (image.SectionAt(begin) is not { } section || image.SectionAt(end - 1) != section
@@ -58,14 +59,33 @@ public static class JumpTableRecovery
             var selected = new HashSet<ulong>();
             foreach (int selector in selectors.Distinct())
             {
+                if (selector >= targets.Length) { selected.Clear(); break; }
                 ulong slot = jump.MemoryDisplacement64 + (ulong)selector * 4;
                 if (image.ReadBytesAtVa(slot, 4) is not { Length: 4 } pointer) { selected.Clear(); break; }
                 ulong target = BitConverter.ToUInt32(pointer);
-                if (!image.IsExecutableVa(target)) { selected.Clear(); break; }
+                if (target != targets[selector] || !image.IsExecutableVa(target)) { selected.Clear(); break; }
                 selected.Add(target);
             }
             if (selected.Count > 0 && selected.SetEquals(targets))
                 yield return new(begin, end, load.IP);
+        }
+
+        bool SelectorLoad(ulong site, Register index, out Instruction load, out ulong start)
+        {
+            if (Previous(site, Mnemonic.Movzx, out load) && load.Op0Register == index)
+            {
+                start = load.IP;
+                return true;
+            }
+            start = 0;
+            // XOR r32,r32; MOV r8,[...] also zero-extends, but only for the low byte of that register.
+            if (!Previous(site, Mnemonic.Mov, out load) || load.Op0Kind != OpKind.Register
+                || load.Op0Register is not (Register.AL or Register.CL or Register.DL or Register.BL)
+                || load.Op0Register.GetFullRegister() != index.GetFullRegister()
+                || !Previous(load.IP, Mnemonic.Xor, out var clear) || clear.OpCount != 2
+                || clear.Op0Register != index || clear.Op1Register != index) return false;
+            start = clear.IP;
+            return true;
         }
 
         bool Previous(ulong next, Mnemonic mnemonic, out Instruction instruction)
@@ -92,9 +112,9 @@ public static class JumpTableRecovery
         site = 0;
         targets = [];
         if (cmp.Op0Kind != OpKind.Register || !IsImm(cmp.Op1Kind)) return false;
-        ulong last = cmp.GetImmediate(1);
-        if (last >= MaxEntries || !dis.TryDecodeAt(cmp.NextIP, out var guard) || guard.Mnemonic != Mnemonic.Ja)
-            return false;
+        if (!dis.TryDecodeAt(cmp.NextIP, out var guard)) return false;
+        int count = GuardCount(cmp.GetImmediate(1), guard.Mnemonic);
+        if (count <= 0) return false;
         site = guard.NextIP;
         if (known?.ContainsKey(site) == true || !dis.TryDecodeAt(site, out var jmp)
             || jmp.Mnemonic != Mnemonic.Jmp || jmp.FlowControl != FlowControl.IndirectBranch
@@ -104,7 +124,7 @@ public static class JumpTableRecovery
             return false;
         int ptr = image.Bitness / 8;
         if (ptr is not (4 or 8) || jmp.MemoryIndexScale != ptr || jmp.MemorySize.GetSize() != ptr) return false;
-        return ReadTable(image, jmp.MemoryDisplacement64, ptr, 0, false, (int)last + 1, out targets, exactBound: true);
+        return ReadTable(image, jmp.MemoryDisplacement64, ptr, 0, false, count, out targets);
     }
 
     public static bool TryRecover(IBinaryImage image, LinearIndex linear, Disassembler dis, ulong jmpVa, out ulong[] targets)
@@ -114,7 +134,7 @@ public static class JumpTableRecovery
         // The back-scans below start from IndexOf(jmpVa) and walk preceding instructions; that's only valid if
         // the jmp is an exact indexed entry (IndexOf otherwise returns the nearest-below line, off by one).
         long line = linear.IndexOf(jmpVa);
-        if (linear.VaAt(line) != jmpVa) return false;
+        if (line >= linear.Count || linear.VaAt(line) != jmpVa) return false;
         if (jmp.Op0Kind == OpKind.Memory && jmp.MemoryIndex != Register.None && line >= 2
             && dis.TryDecodeAt(linear.VaAt(line - 2), out var cmp) && cmp.Mnemonic == Mnemonic.Cmp
             && cmp.NextIP == linear.VaAt(line - 1)
@@ -137,7 +157,8 @@ public static class JumpTableRecovery
         targets = [];
         var idx = jmp.MemoryIndex;
         int scale = jmp.MemoryIndexScale;
-        if (idx == Register.None || (scale != 4 && scale != 8)) return false; // need an indexed table
+        if (idx == Register.None || scale is not (4 or 8) || jmp.MemorySize.Bytes != scale
+            || jmp.SegmentPrefix is Register.FS or Register.GS) return false; // need an indexed table
 
         ulong tableStart;
         var baseReg = jmp.MemoryBase;
@@ -159,18 +180,20 @@ public static class JumpTableRecovery
         targets = [];
         Register jreg = Full(jmp.Op0Register);
         Register baseReg = Register.None, tabReg = Register.None, idxReg = Register.None;
-        ulong dispT = 0;
+        ulong dispT = 0, loadVa = 0, addVa = 0, next = jmpVa;
         bool haveAdd = false, haveLoad = false;
 
         long start = linear.IndexOf(jmpVa);
         for (long k = start - 1; k >= 0 && start - k <= BackWindow; k--)
         {
-            if (!dis.TryDecodeAt(linear.VaAt(k), out var ins)) break;
-            if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall or FlowControl.Return) break;
+            if (!linear.IsReachableCodeAt(k) || !dis.TryDecodeAt(linear.VaAt(k), out var ins)
+                || ins.NextIP != next || ins.FlowControl != FlowControl.Next) break;
+            next = ins.IP;
 
             if (!haveAdd && ins.Mnemonic == Mnemonic.Add && ins.Op0Kind == OpKind.Register
                 && Full(ins.Op0Register) == jreg && ins.Op1Kind == OpKind.Register)
             {
+                addVa = ins.IP;
                 baseReg = Full(ins.Op1Register);
                 haveAdd = true;
             }
@@ -181,31 +204,31 @@ public static class JumpTableRecovery
                 tabReg = ins.MemoryBase == Register.None ? Register.None : Full(ins.MemoryBase);
                 idxReg = ins.MemoryIndex;
                 dispT = ins.MemoryDisplacement64;
+                loadVa = ins.IP;
                 haveLoad = true;
-                if (tabReg == Register.None) break;
+                break;
             }
+            else if (ins.GetWrittenRegisters().Any(reg => Full(reg) == jreg)) break;
         }
         if (!haveAdd || !haveLoad) return false;
 
-        if (!FindLeaRip(linear, dis, jmpVa, baseReg, out ulong baseAddr)) return false;
-        ulong tableAddr = baseReg == tabReg ? baseAddr
-            : FindLeaRip(linear, dis, jmpVa, tabReg, out ulong ta) ? ta : 0;
-        if (tableAddr == 0) return false;
+        if (!FindLeaRip(linear, dis, addVa, baseReg, out ulong baseAddr)
+            || tabReg == Register.None || !FindLeaRip(linear, dis, loadVa, tabReg, out ulong tableAddr)) return false;
 
         ulong tableStart = tableAddr + dispT;
         if (!image.IsMappedVa(tableStart)) return false;
-        int count = FindBoundsCount(linear, dis, jmpVa, idxReg);
+        int count = FindBoundsCount(linear, dis, loadVa, idxReg);
         return ReadTable(image, tableStart, entrySize: 4, baseAddr, isRva: true, count, out targets);
     }
 
-    private static bool ReadTable(IBinaryImage image, ulong tableStart, int entrySize, ulong baseAddr, bool isRva, int count, out ulong[] targets, bool exactBound = false)
+    private static bool ReadTable(IBinaryImage image, ulong tableStart, int entrySize, ulong baseAddr, bool isRva, int count, out ulong[] targets)
     {
         var list = new List<ulong>();
         var seen = new HashSet<ulong>();
         // FindBoundsCount already returns the entry count (N+1 for `cmp idx,N; ja default`), so use it
         // directly — `count + 1` read one entry past the table (a spurious case when the next bytes happen to
         // look like a code address). The IsExecutableVa break below still bounds an unknown/over-large count.
-        int limit = count > 0 ? Math.Min(count, MaxEntries) : UnknownCap;
+        int limit = count >= 0 ? count : UnknownCap;
         for (int i = 0; i < limit; i++)
         {
             var b = image.ReadBytesAtVa(tableStart + (ulong)(i * entrySize), entrySize);
@@ -217,7 +240,7 @@ public static class JumpTableRecovery
             list.Add(t); // index is the selector; repeated destinations still occupy slots
             seen.Add(t);
         }
-        bool valid = exactBound ? list.Count == count : seen.Count >= 2;
+        bool valid = count >= 0 ? count > 0 && list.Count == count : seen.Count >= 2;
         targets = valid ? [.. list] : [];
         return valid;
     }
@@ -228,33 +251,48 @@ public static class JumpTableRecovery
         addr = 0;
         Register want = Full(reg);
         long start = linear.IndexOf(fromVa);
+        ulong next = fromVa;
         for (long k = start - 1; k >= 0 && start - k <= BackWindow; k--)
         {
-            if (!dis.TryDecodeAt(linear.VaAt(k), out var ins)) return false;
-            if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall or FlowControl.Return) return false;
-            if (ins.Op0Kind == OpKind.Register && Full(ins.Op0Register) == want)
+            if (!linear.IsReachableCodeAt(k) || !dis.TryDecodeAt(linear.VaAt(k), out var ins)
+                || ins.NextIP != next || ins.FlowControl != FlowControl.Next) return false;
+            next = ins.IP;
+            if (ins.Mnemonic == Mnemonic.Lea && ins.Op0Register == want && ins.IsIPRelativeMemoryOperand)
             {
-                if (ins.Mnemonic == Mnemonic.Lea && ins.IsIPRelativeMemoryOperand) { addr = ins.IPRelativeMemoryAddress; return true; }
-                return false; // the register was set by something else first — can't resolve statically
+                addr = ins.IPRelativeMemoryAddress;
+                return true;
             }
+            if (ins.GetWrittenRegisters().Any(written => Full(written) == want)) return false;
         }
         return false;
     }
 
-    /// <summary>Entry count from a preceding <c>cmp idx, N</c> (assumes <c>ja default</c> ⇒ N+1 entries), or -1.</summary>
-    private static int FindBoundsCount(LinearIndex linear, Disassembler dis, ulong fromVa, Register idxReg)
+    // Only the fallthrough of an unsigned guard constrains the value consumed at the lookup.
+    private static int GuardCount(ulong limit, Mnemonic branch) => branch switch
     {
-        Register want = Full(idxReg);
+        Mnemonic.Ja when limit < MaxEntries => (int)limit + 1,
+        Mnemonic.Jae when limit <= MaxEntries => (int)limit,
+        _ => -1
+    };
+
+    private static int FindBoundsCount(LinearIndex linear, Disassembler dis, ulong fromVa, Register index)
+    {
         long start = linear.IndexOf(fromVa);
+        ulong next = fromVa;
         for (long k = start - 1; k >= 0 && start - k <= BackWindow; k--)
         {
-            if (!dis.TryDecodeAt(linear.VaAt(k), out var ins)) break;
-            if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall or FlowControl.Return) break;
-            if (ins.Mnemonic == Mnemonic.Cmp && ins.Op0Kind == OpKind.Register && Full(ins.Op0Register) == want && IsImm(ins.Op1Kind))
-            {
-                ulong n = ins.GetImmediate(1);
-                if (n < MaxEntries) return (int)n + 1;
-            }
+            if (!linear.IsReachableCodeAt(k) || !dis.TryDecodeAt(linear.VaAt(k), out var ins) || ins.NextIP != next) break;
+            next = ins.IP;
+            if (ins.Mnemonic is Mnemonic.Ja or Mnemonic.Jae && k > 0
+                && (ins.NearBranchTarget < ins.NextIP || ins.NearBranchTarget > fromVa)
+                && linear.IsReachableCodeAt(k - 1) && dis.TryDecodeAt(linear.VaAt(k - 1), out var cmp)
+                && cmp.NextIP == ins.IP && cmp.Mnemonic == Mnemonic.Cmp && cmp.Op0Register == index && IsImm(cmp.Op1Kind))
+                return GuardCount(cmp.GetImmediate(1), ins.Mnemonic);
+
+            if (ins.FlowControl != FlowControl.Next) break;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Register == index && ins.Op1Kind == OpKind.Register)
+                index = ins.Op1Register;
+            else if (ins.GetWrittenRegisters().Any(reg => Full(reg) == Full(index))) break;
         }
         return -1;
     }

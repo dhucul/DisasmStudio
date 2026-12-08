@@ -1283,6 +1283,81 @@ public sealed class RegressionTests : IDisposable
     }
 
     [Theory]
+    [InlineData("33D2", "8A91", 2, true)]   // xor edx,edx; mov dl,[ecx+disp32]
+    [InlineData("31D2", "8A91", 2, true)]
+    [InlineData("33C0", "8A91", 2, false)]  // cleared a different register
+    [InlineData("33D2", "8AB1", 2, false)]  // DH instead of DL
+    [InlineData("33C9", "8A89", 1, false)]  // destroyed the bounded index
+    [InlineData("33D2", "8A91", 2, false, true)]
+    public void PartialByteSwitchLoadRequiresAZeroExtendedSelector(string clear, string mov, int index, bool valid, bool reached = false)
+    {
+        byte[] bytes = Enumerable.Repeat((byte)0xCC, 0x60).ToArray();
+        Convert.FromHexString("83F9027717" + clear + mov + "40100000FF24").CopyTo(bytes, 0);
+        bytes[15] = (byte)(0x85 | index << 3);
+        Put32(bytes, 16, 0x1030);
+        for (int i = 0; i < 3; i++)
+        {
+            bytes[0x18 + 2 * i] = 0xC3;
+            Put32(bytes, 0x30 + 4 * i, (uint)(0x1018 + 2 * i));
+            bytes[0x40 + i] = (byte)(2 - i);
+        }
+        if (reached) Convert.FromHexString("EB27").CopyTo(bytes, 0x18); // case target jumps to the second selector byte
+        using var image = RawImage.Load(Write("partial-selector.bin", bytes), 0x1000, 32);
+        var result = AnalysisEngine.Analyze(image);
+        Assert.Equal(3, result.JumpTables[0x100D].Length);
+        if (reached)
+        {
+            long row = result.Linear.IndexOf(0x1041);
+            Assert.Equal(0x1041UL, result.Linear.VaAt(row));
+            Assert.True(result.Linear.IsReachableCodeAt(row));
+        }
+        Assert.Equal(valid, result.Linear.KindAt(result.Linear.IndexOf(0x1040)) == LinearLineKind.SwitchSelectorData);
+        Assert.Equal(valid, result.Xrefs.To(0x1040).Any(x => x.From == 0x1007 && x.Kind == XrefKind.Data)
+            && result.Comments.TryGetValue(0x1040, out var label) && label.Contains("Switch selector table"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BranchFromInsideAnOperandNeedsAnIndependentStartToReferencePadding(bool realOverlap)
+    {
+        byte[] bytes = Enumerable.Repeat((byte)0xCC, 0x20).ToArray();
+        // Sweep sees JNZ at 1004. The entry jumps to MOV EAX,imm32 at 1003 instead.
+        Convert.FromHexString("EB01B0B875090000").CopyTo(bytes, 0);
+        if (realOverlap) Convert.FromHexString("75FAC3").CopyTo(bytes, 8);
+        else bytes[8] = 0xC3;
+        bytes[0x10] = 0xC3;
+        NamedSymbol[] symbols = [new(0x1010, "next", NamedSymbolKind.Function)];
+        using var image = RawImage.Load(Write("padding-reference.bin", bytes), 0x1000, 32, 0x1000, symbols);
+        var result = AnalysisEngine.Analyze(image);
+        long line = result.Linear.IndexOf(0x100F);
+        Assert.Equal(realOverlap, result.Xrefs.To(0x100F).Any(x => x.From == 0x1004 && x.Kind == XrefKind.CondJump));
+        Assert.Equal(realOverlap ? LinearLineKind.Code : LinearLineKind.AlignmentPadding, result.Linear.KindAt(line));
+        if (realOverlap) Assert.Equal(0x100FUL, result.Linear.VaAt(line));
+        else Assert.Null(result.NameFor(0x100F));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void DirectJumpToHandlerNopKeepsTheTargetInstruction(int offset)
+    {
+        byte[] bytes = Enumerable.Repeat((byte)0xCC, 0x68).ToArray();
+        bytes[0] = 0xEB; bytes[1] = (byte)(0x0E + offset);
+        Convert.FromHexString("9090B850100000E924000000").CopyTo(bytes, 0x10);
+        Convert.FromHexString("FF2560100000").CopyTo(bytes, 0x40);
+        NamedSymbol[] symbols = [new(0x1010, "handler", NamedSymbolKind.Function)];
+        using var raw = RawImage.Load(Write("reached-handler.bin", bytes), 0x1000, 32, 0x1000, symbols);
+        using var image = new ImportedImage(raw, new ImportEntry("vcruntime140.dll", "CxxFrameHandler3", 0x1060));
+        var result = AnalysisEngine.Analyze(image);
+        ulong target = 0x1010UL + (uint)offset;
+        long row = result.Linear.IndexOf(target);
+        Assert.Equal(target, result.Linear.VaAt(row));
+        Assert.True(result.Linear.IsReachableCodeAt(row));
+        Assert.Contains(result.Xrefs.To(target), x => x.From == 0x1000 && x.Kind == XrefKind.Jump);
+    }
+
+    [Theory]
     [InlineData(2, true)]
     [InlineData(9, false)]
     public void GuardedByteLookupIsLabeledOnlyWhenItSelectsTheRecoveredTargets(byte lastSelector, bool confirmed)
@@ -1294,6 +1369,8 @@ public sealed class RegressionTests : IDisposable
         Put32(bytes, 0x30, 0x1018);
         Put32(bytes, 0x34, 0x101A);
         Put32(bytes, 0x38, 0x101C);
+        // An out-of-bounds selector can still land on a valid pointer to the same case.
+        Put32(bytes, 0x54, 0x101C);
         bytes[0x40] = 0;
         bytes[0x41] = 1;
         bytes[0x42] = lastSelector;
@@ -2770,7 +2847,7 @@ public sealed class RegressionTests : IDisposable
     }
 
     [Fact]
-    public void LinearIndexPreservesBit62AndRejectsReservedBit63()
+    public void LinearIndexKeepsAddressAndKindIndependentAcrossBit63()
     {
         const ulong highVa = (1UL << 62) + 0x1234;
         var index = new LinearIndex();
@@ -2782,7 +2859,13 @@ public sealed class RegressionTests : IDisposable
         Assert.True(index.IsUnreachableAt(0));
         Assert.Equal(highVa + 2, index.VaAt(1));
         Assert.True(index.IsDataAt(1));
-        Assert.Throws<ArgumentOutOfRangeException>(() => index.Add(1UL << 63));
+        index.Add(1UL << 63);
+        index.Add(ulong.MaxValue, isData: true);
+        Assert.Equal(1UL << 63, index.VaAt(2));
+        Assert.False(index.IsDataAt(2));
+        Assert.Equal(3L, index.IndexOf(ulong.MaxValue));
+        Assert.Equal(ulong.MaxValue, index.VaAt(3));
+        Assert.True(index.IsDataAt(3));
     }
 
     [Fact]

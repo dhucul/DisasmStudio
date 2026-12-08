@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Text;
 using DisasmStudio.Core.Analysis;
 
@@ -40,8 +42,13 @@ public static class ArgStringScanner
     /// off-thread read pattern the section sweep already uses. Empty if <paramref name="regs"/> is null.</summary>
     public static List<FoundString> Scan(DebuggerEngine eng, RegisterSet? regs, int maxResults = 4096)
     {
+        return ScanMemory(eng.ReadMemory, regs, maxResults);
+    }
+
+    internal static List<FoundString> ScanMemory(Func<ulong, int, byte[]> readMemory, RegisterSet? regs, int maxResults)
+    {
         var found = new List<FoundString>();
-        if (regs is null) return found;
+        if (regs is null || maxResults <= 0) return found;
 
         bool is32 = regs.Is32;
         int ptr = is32 ? 4 : 8;
@@ -54,29 +61,29 @@ public static class ArgStringScanner
         foreach (var (name, value) in regs.Items)
         {
             if (Skip.Contains(name)) continue;
-            TryDeref(eng, value, is32, maxAddr, cache, seenVa, found, ref budget);
+            TryDeref(readMemory, value, is32, maxAddr, cache, seenVa, found, ref budget);
             if (found.Count >= maxResults || budget <= 0) return found;
         }
 
         // (b) stack words from SP upward — x86 passes all arguments here; on x64 the 5th argument onward sits
         //     past the 32-byte shadow space, and local string pointers live nearby. Bounded by StackWords.
-        var stack = eng.ReadMemory(regs.Sp, StackWords * ptr);
+        var stack = readMemory(regs.Sp, StackWords * ptr);
         for (int i = 0; i + ptr <= stack.Length; i += ptr)
         {
             ulong word = is32 ? BitConverter.ToUInt32(stack, i) : BitConverter.ToUInt64(stack, i);
-            TryDeref(eng, word, is32, maxAddr, cache, seenVa, found, ref budget);
+            TryDeref(readMemory, word, is32, maxAddr, cache, seenVa, found, ref budget);
             if (found.Count >= maxResults || budget <= 0) break;
         }
         return found;
     }
 
-    private static void TryDeref(DebuggerEngine eng, ulong p, bool is32, ulong maxAddr,
+    private static void TryDeref(Func<ulong, int, byte[]> readMemory, ulong p, bool is32, ulong maxAddr,
         Dictionary<ulong, FoundString?> cache, HashSet<ulong> seenVa, List<FoundString> found, ref int budget)
     {
         if (p < 0x10000 || p >= maxAddr) return;
         if (!cache.TryGetValue(p, out var proto))
         {
-            proto = Resolve(eng, p, MaxDepth, is32, maxAddr, ref budget);
+            proto = Resolve(readMemory, p, MaxDepth, is32, maxAddr, ref budget);
             cache[p] = proto;
         }
         if (proto is not null && seenVa.Add(proto.Va)) found.Add(proto);
@@ -85,11 +92,11 @@ public static class ArgStringScanner
     /// <summary>Follow up to <paramref name="depth"/> pointer hops from <paramref name="p"/> looking for a
     /// string; the returned <see cref="FoundString"/>'s VA is where the string actually lives (so its text and
     /// address agree), else null.</summary>
-    private static FoundString? Resolve(DebuggerEngine eng, ulong p, int depth, bool is32, ulong maxAddr, ref int budget)
+    private static FoundString? Resolve(Func<ulong, int, byte[]> readMemory, ulong p, int depth, bool is32, ulong maxAddr, ref int budget)
     {
         if (budget <= 0 || depth < 0 || p < 0x10000 || p >= maxAddr) return null;
         budget--;
-        var mem = eng.ReadMemory(p, ReadLength);
+        var mem = readMemory(p, ReadLength);
         if (mem.Length == 0) return null;
 
         if (Classify(mem, p) is { } s) return s;
@@ -99,7 +106,7 @@ public static class ArgStringScanner
             ulong inner = is32
                 ? (mem.Length >= 4 ? BitConverter.ToUInt32(mem, 0) : 0)
                 : (mem.Length >= 8 ? BitConverter.ToUInt64(mem, 0) : 0);
-            if (inner != p) return Resolve(eng, inner, depth - 1, is32, maxAddr, ref budget);
+            if (inner != p) return Resolve(readMemory, inner, depth - 1, is32, maxAddr, ref budget);
         }
         return null;
     }
@@ -117,15 +124,19 @@ public static class ArgStringScanner
         // UTF-16LE: alternating printable / zero bytes, terminated by a wide NUL.
         if (n >= 4 && b[1] == 0 && b[3] == 0 && IsStringHead(b[0]) && IsStringHead(b[2]))
         {
-            int len = 0;
-            while (len + 1 < n && !(b[len] == 0 && b[len + 1] == 0)) len += 2;
-            int chars = len / 2;
-            if (chars >= MinChars)
+            // Windows thread memory is little-endian. An odd tail is only half a code unit.
+            var units = MemoryMarshal.Cast<byte, char>(b.AsSpan(0, n & ~1));
+            int end = units.IndexOf('\0');
+            if (end < MinChars) return null;
+            var text = units[..end];
+            var remaining = text;
+            while (!remaining.IsEmpty)
             {
-                var sb = new StringBuilder(chars);
-                for (int k = 0; k < len; k += 2) sb.Append((char)b[k]);
-                return new FoundString(va, chars, true, sb.ToString()) { Referenced = true };
+                if (Rune.DecodeFromUtf16(remaining, out var ch, out int consumed) != OperationStatus.Done
+                    || Rune.IsControl(ch) && ch.Value is not (9 or 10 or 13)) return null;
+                remaining = remaining[consumed..];
             }
+            return new FoundString(va, end, true, text.ToString()) { Referenced = true };
         }
         // ANSI: a printable run (tab/LF/CR allowed inside so a "…%s\n" message isn't truncated) ending in NUL.
         if (IsStringHead(b[0]))
@@ -134,9 +145,7 @@ public static class ArgStringScanner
             while (len < n && b[len] != 0 && IsStrChar(b[len])) len++;
             if (len >= MinChars && len < n && b[len] == 0)
             {
-                var sb = new StringBuilder(len);
-                for (int k = 0; k < len; k++) sb.Append((char)b[k]);
-                return new FoundString(va, len, false, sb.ToString()) { Referenced = true };
+                return new FoundString(va, len, false, Encoding.ASCII.GetString(b, 0, len)) { Referenced = true };
             }
         }
         return null;

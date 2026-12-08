@@ -15,20 +15,26 @@ internal static class ExceptionStore
     private static string FilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DisasmStudio", "exceptions.json");
 
-    public static ExceptionFilter Load()
+    public static ExceptionFilter Load() => Load(FilePath, out _loadFailed);
+
+    internal static ExceptionFilter Load(string path, out bool loadFailed)
     {
+        loadFailed = false;
         try
         {
-            if (File.Exists(FilePath))
+            if (File.Exists(path))
             {
-                var f = JsonSerializer.Deserialize<ExceptionFilter>(File.ReadAllText(FilePath));
-                if (f is not null) { UpgradeDefaults(f); return f; }
+                var f = JsonSerializer.Deserialize<ExceptionFilter>(File.ReadAllText(path));
+                if (f?.Default is null || f.Rules is null || f.Rules.Exists(rule => rule is null))
+                    throw new InvalidDataException("Exception policy contains a missing default or rule.");
+                UpgradeDefaults(f);
+                return f;
             }
         }
         catch (Exception ex)
         {
-            _loadFailed = true;
-            System.Diagnostics.Debug.WriteLine($"Could not load exception policy '{FilePath}': {ex}");
+            loadFailed = true;
+            System.Diagnostics.Debug.WriteLine($"Could not load exception policy '{path}': {ex}");
         }
         return ExceptionFilter.CreateDefault();   // first run (or unreadable): sensible starter policy
     }
