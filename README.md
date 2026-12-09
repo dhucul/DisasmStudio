@@ -6,10 +6,17 @@ assemblies to C#. It presents linear, control-flow graph, call-graph, decompiler
 the usual reverse-engineering side panels and fluid navigation. Built to stay crisp on 4K/5K monitors
 and responsive on large files.
 
-## Release 2.38.19
+## Release 2.38.20
 
-The Windows x64 installer is `DisasmStudio-Setup-2.38.19.exe`. It bundles the .NET runtime and both
+The Windows x64 installer is `DisasmStudio-Setup-2.38.20.exe`. It bundles the .NET runtime and both
 the x86 and x64 managed-debug hosts. Local builds place it in `installer/Output/`.
+
+- **Disassembly.** Raw x86 and x64 images retain their entry function at address zero. ELF Thumb entry points and function symbols resolve to the instruction address. 8051 branches use the CPU address of the first byte when loading at a nonzero base.
+- **File loading.** The loader rejects inconsistent ELF table headers, unsupported ELF machine and class combinations, and conflicting Mach-O CPU and header widths.
+- **Hex view and search.** Sparse rows show readable bytes after gaps. Selection and navigation handle unaligned bases and high addresses. Exact byte searches reuse matching prefixes across read windows.
+- **Image lifetime.** Replacing a document waits for outstanding analysis and managed metadata readers before releasing the old image.
+
+### Previous release 2.38.19
 
 - **Binary analysis.** PE exports include ordinal-only entries, and ELF symbols defined at address zero are preserved.
 - **Headless CLI.** Raw 8051 input defaults to base zero. Unsupported 8051 decompilation and emulation return an error.
@@ -433,7 +440,7 @@ For 2.38.18, all 1,544 Release tests passed (1,469 core and 75 WPF). Measured br
 
 ### Build the installer
 
-The 2.38.19 installer uses Inno Setup 7. Pass its compiler path to the build script.
+The 2.38.20 installer uses Inno Setup 7. Pass its compiler path to the build script.
 
 ```powershell
 .\installer\build-installer.ps1 -Iscc "$env:ProgramFiles\Inno Setup 7\ISCC.exe"
