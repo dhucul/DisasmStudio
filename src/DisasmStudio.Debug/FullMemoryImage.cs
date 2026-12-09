@@ -52,6 +52,7 @@ public sealed class FullMemoryImage(DebuggerEngine eng) : IBinaryImage
     {
         var b = eng.ReadMemory(va, dest.Length);
         b.CopyTo(dest);
+        dest[b.Length..].Clear();
         return b.Length;
     }
 }

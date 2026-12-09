@@ -505,7 +505,7 @@ public static class AnalysisEngine
     {
         var names = new Dictionary<ulong, string>();
         foreach (var sym in image.Symbols) names[sym.Va] = Demangler.Demangle(sym.Name);   // imports, exports, ELF funcs (C++ demangled)
-        if (image.EntryVa != 0 && image.IsExecutableVa(image.EntryVa)) names.TryAdd(image.EntryVa, "start");
+        if (image.HasEntryPoint && image.IsExecutableVa(image.EntryVa)) names.TryAdd(image.EntryVa, "start");
         foreach (var f in image.FunctionStarts) names.TryAdd(f, $"sub_{f:X}");   // .pdata functions
         foreach (var t in callTargets) names.TryAdd(t, $"sub_{t:X}");
         foreach (var t in branchTargets) names.TryAdd(t, $"loc_{t:X}");
@@ -515,7 +515,7 @@ public static class AnalysisEngine
     /// <summary>Legitimate roots for the recursive-descent code map.</summary>
     private static IEnumerable<ulong> CodeSeeds(IBinaryImage image, List<ulong> ptrTargets)
     {
-        if (image.EntryVa != 0) yield return image.EntryVa;
+        if (image.HasEntryPoint) yield return image.EntryVa;
         foreach (var f in image.FunctionStarts) yield return f;   // PE x64 .pdata — authoritative function list
         foreach (var sym in image.Symbols)
             if (sym.Kind is NamedSymbolKind.Function or NamedSymbolKind.Export) yield return sym.Va;
@@ -527,7 +527,7 @@ public static class AnalysisEngine
         List<ulong> ptrTargets, CodeBitmap code, HashSet<ulong> jumpTargets, NoReturnInfo noReturn)
     {
         var seeds = new SortedSet<ulong>();
-        if (image.EntryVa != 0 && image.IsExecutableVa(image.EntryVa)) seeds.Add(image.EntryVa);
+        if (image.HasEntryPoint && image.IsExecutableVa(image.EntryVa)) seeds.Add(image.EntryVa);
         foreach (var sym in image.Symbols)
             if (sym.Kind is NamedSymbolKind.Function or NamedSymbolKind.Export && image.IsExecutableVa(sym.Va))
                 seeds.Add(sym.Va);

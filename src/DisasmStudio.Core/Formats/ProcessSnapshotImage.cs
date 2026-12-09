@@ -213,11 +213,12 @@ public sealed class ProcessSnapshotImage : IBinaryImage
     public int ReadVa(ulong va, Span<byte> dest)
     {
         int i = FindSeg(va);
-        if (i < 0 || dest.Length == 0) return 0;
+        if (i < 0) { dest.Clear(); return 0; }
         var s = _segs[i];
         int avail = s.Size - (int)(va - s.Va);
         int n = Math.Min(dest.Length, avail);
         _edits.CopyTo(s.Start + (int)(va - s.Va), dest[..n]);
+        dest[n..].Clear();
         return n;
     }
 

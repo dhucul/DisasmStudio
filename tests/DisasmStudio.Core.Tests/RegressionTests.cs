@@ -2956,7 +2956,7 @@ public sealed class RegressionTests : IDisposable
     {
         byte[] bytes =
         [
-            0x12, 0x00, 0x08, // 1000: lcall 1008
+            0x12, 0x10, 0x08, // 1000: lcall 1008
             0x74, 0x2A,       // unreachable mov A,#2Ah
             0x22,             // unreachable ret
             0x00, 0x00,

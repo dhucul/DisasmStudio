@@ -25,11 +25,11 @@ public static class VmFinder
     public static Result Find(IBinaryImage image)
     {
         var dis = new Disassembler(image);
-        string why = image.EntryVa == 0 || !image.IsExecutableVa(image.EntryVa)
+        string why = !image.HasEntryPoint || !image.IsExecutableVa(image.EntryVa)
             ? "image has no executable entry point."
             : "no VM dispatch shape found from the entry point.";
 
-        if (image.EntryVa != 0 && image.IsExecutableVa(image.EntryVa))
+        if (image.HasEntryPoint && image.IsExecutableVa(image.EntryVa))
         {
             var entry = ScanFromEntry(image, dis);
             if (entry is not null) return entry;

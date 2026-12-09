@@ -190,9 +190,10 @@ public sealed class PeMemoryImage : IBinaryImage
     public int ReadVa(ulong va, Span<byte> dest)
     {
         int off = VaToOffset(va);
-        if (off < 0 || dest.Length == 0) return 0;
+        if (off < 0) { dest.Clear(); return 0; }
         int n = Math.Min(dest.Length, _bytes.Length - off);
         _edits.CopyTo(off, dest[..n]);
+        dest[n..].Clear();
         return n;
     }
 

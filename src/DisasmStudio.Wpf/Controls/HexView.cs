@@ -406,7 +406,7 @@ public sealed class HexView : Grid
         addr = 0;
         if (_image is null) return false;
         int r = Math.Max(0, (int)(p.Y / _rowHeight));
-        ulong rowAddr = _topAddress + (ulong)(r * BytesPerRow);
+        ulong rowOffset = (ulong)r * BytesPerRow;
 
         int col;
         if (p.X >= AsciiX) col = (int)((p.X - AsciiX) / _charWidth);
@@ -418,10 +418,8 @@ public sealed class HexView : Grid
         else col = 0;
         col = Math.Clamp(col, 0, BytesPerRow - 1);
 
-        ulong a = rowAddr + (ulong)col;
-        if (a < _image.MinVa) a = _image.MinVa;
-        if (a >= _image.MaxVa) a = _image.MaxVa > _image.MinVa ? _image.MaxVa - 1 : _image.MinVa;
-        addr = a;
+        if (_image.MaxVa <= _topAddress) return false;
+        addr = _topAddress + Math.Min(rowOffset + (ulong)col, _image.MaxVa - 1 - _topAddress);
         return true;
     }
 
@@ -523,11 +521,16 @@ public sealed class HexView : Grid
         return addr >= lo && addr <= hi;
     }
 
+    internal static long CopyLength(ulong lo, ulong hi) =>
+        1 + (long)Math.Min(hi - lo, (ulong)(MaxCopyBytes - 1));
+
+    private long CaretColumn => _hasSelection ? (long)(_selCaret - RowStart(_selCaret)) : 0;
+
     private void CopySelection(bool asText)
     {
         if (_image is null || !_hasSelection) return;
         var (lo, hi) = SelRange();
-        long count = Math.Min((long)(hi - lo) + 1, MaxCopyBytes);
+        long count = CopyLength(lo, hi);
 
         var sb = new StringBuilder();
         var buf = new byte[4096];
@@ -552,6 +555,21 @@ public sealed class HexView : Grid
         try { Clipboard.SetText(sb.ToString()); } catch { /* clipboard busy */ }
     }
 
+    // A row can contain several readable runs separated by gaps.
+    internal static int ReadHexRow(IBinaryImage image, ulong address, Span<byte> row)
+    {
+        int bits = 0;
+        int length = address < image.MaxVa ? (int)Math.Min((ulong)row.Length, image.MaxVa - address) : 0;
+        for (int column = 0; column < length;)
+        {
+            int read = image.ReadVa(address + (ulong)column, row[column..length]);
+            if (read == 0) { column++; continue; }
+            bits |= ((1 << read) - 1) << column;
+            column += read;
+        }
+        return bits;
+    }
+
     private void Render(DrawingContext dc, double width, double height)
     {
         dc.DrawRectangle(BgBrush, null, new Rect(0, 0, width, height));
@@ -566,24 +584,26 @@ public sealed class HexView : Grid
         var row = new byte[BytesPerRow];
         for (int r = 0; r < rows; r++)
         {
-            ulong addr = _topAddress + (ulong)(r * BytesPerRow);
-            if (addr >= _image.MaxVa) break;
+            ulong offset = (ulong)r * BytesPerRow;
+            if (_topAddress >= _image.MaxVa || offset >= _image.MaxVa - _topAddress) break;
+            ulong addr = _topAddress + offset;
+            ulong rowLast = addr + Math.Min((ulong)BytesPerRow - 1, _image.MaxVa - 1 - addr);
 
             Array.Clear(row);
-            int read = _image.ReadVa(addr, row);
+            int readable = ReadHexRow(_image, addr, row);
             double y = r * _rowHeight;
 
-            if (_hasSelection && selHi >= addr && selLo <= addr + BytesPerRow - 1)
+            if (_hasSelection && selHi >= addr && selLo <= rowLast)
             {
                 int cStart = selLo > addr ? (int)(selLo - addr) : 0;
-                int cEnd = selHi < addr + BytesPerRow - 1 ? (int)(selHi - addr) : BytesPerRow - 1;
+                int cEnd = (int)(Math.Min(selHi, rowLast) - addr);
                 DrawSelection(dc, hexX, asciiX, y, cStart, cEnd);
             }
 
             // Wash bytes that changed since the last step (debugger), before the text so it stays legible.
             if (_changedVas.Count > 0)
                 for (int c = 0; c < BytesPerRow; c++)
-                    if (_changedVas.Contains(addr + (ulong)c))
+                    if ((ulong)c <= rowLast - addr && _changedVas.Contains(addr + (ulong)c))
                     {
                         dc.DrawRectangle(ChangedBrush, null,
                             new Rect(hexX + HexCharOffset(c) * _charWidth, y, 2 * _charWidth, _rowHeight));
@@ -597,7 +617,7 @@ public sealed class HexView : Grid
             var ascii = new StringBuilder(BytesPerRow);
             for (int c = 0; c < BytesPerRow; c++)
             {
-                if (c < read)
+                if ((readable & (1 << c)) != 0)
                 {
                     byte b = row[c];
                     hex.Append(b.ToString("X2")).Append(' ');
@@ -607,13 +627,14 @@ public sealed class HexView : Grid
                 if (c == 7) hex.Append(' ');
             }
 
-            Draw(dc, hex.ToString(), hexX, y, read > 0 ? HexBrush : DimBrush, dpi);
+            Draw(dc, hex.ToString(), hexX, y, readable != 0 ? HexBrush : DimBrush, dpi);
             Draw(dc, ascii.ToString(), asciiX, y, AsciiBrush, dpi);
 
             // Re-draw edited bytes in the patch colour so changes stand out.
             if (_image.IsDirty)
-                for (int c = 0; c < read; c++)
+                for (int c = 0; c < BytesPerRow; c++)
                 {
+                    if ((readable & (1 << c)) == 0) continue;
                     int off = _image.VaToOffset(addr + (ulong)c);
                     if (off >= 0 && _image.IsPatchedAt(off))
                         Draw(dc, row[c].ToString("X2"), hexX + HexCharOffset(c) * _charWidth, y, PatchBrush, dpi);
@@ -725,8 +746,8 @@ public sealed class HexView : Grid
                 case Key.Right: _owner.MoveCaret(1, shift); break;
                 case Key.Up: _owner.MoveCaret(-BytesPerRow, shift); break;
                 case Key.Down: _owner.MoveCaret(BytesPerRow, shift); break;
-                case Key.Home: _owner.MoveCaret(-(long)(_owner._selCaret % BytesPerRow), shift); break;
-                case Key.End: _owner.MoveCaret(BytesPerRow - 1 - (long)(_owner._selCaret % BytesPerRow), shift); break;
+                case Key.Home: _owner.MoveCaret(-_owner.CaretColumn, shift); break;
+                case Key.End: _owner.MoveCaret(BytesPerRow - 1 - _owner.CaretColumn, shift); break;
                 case Key.PageUp: _owner.MoveCaret(-(long)rows * BytesPerRow, shift); break;
                 case Key.PageDown: _owner.MoveCaret((long)rows * BytesPerRow, shift); break;
                 default: return;

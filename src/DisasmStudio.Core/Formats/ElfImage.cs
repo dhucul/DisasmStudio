@@ -31,6 +31,7 @@ public sealed class ElfImage : IBinaryImage, IDisposable
     public string ArchName { get; }
     public ulong ImageBase => 0;
     public ulong EntryVa { get; }
+    public bool HasEntryPoint { get; }
     public bool IsDll => false;
     public IReadOnlyList<Section> Sections => _sections;
     public IReadOnlyList<NamedSymbol> Symbols => _symbols;
@@ -63,16 +64,24 @@ public sealed class ElfImage : IBinaryImage, IDisposable
             throw new BinaryFormatException("Invalid ELF header size.");
 
         ushort machine = _f.ReadU16(0x12);   // e_machine: 0x03 x86, 0x3E x64, 0x28 ARM, 0xB7 AArch64
+        ulong encodedEntry = _is64 ? _f.ReadU64(0x18) : _f.ReadU32(0x18);
+        HasEntryPoint = encodedEntry != 0;
+        if ((machine is 0x3E or 0xB7) && !_is64)
+            throw new BinaryFormatException("ELF ILP32 on a 64-bit ISA is not supported.");
+        if ((machine is 0x03 or 0x28) && _is64)
+            throw new BinaryFormatException("ELF class is incompatible with this machine.");
         (_arch, ArchName) = machine switch
         {
             0x03 => (Architecture.X86, "x86"),
             0x3E => (Architecture.X64, "x64"),
+            0x28 when (encodedEntry & 1) != 0 => (Architecture.Thumb, "thumb"),
             0x28 => (Architecture.Arm, "arm"),
             0xB7 => (Architecture.Arm64, "arm64"),
             _ => throw new BinaryFormatException($"Unsupported ELF machine 0x{machine:X}."),
         };
 
-        EntryVa = _is64 ? _f.ReadU64(0x18) : _f.ReadU32(0x18);
+        EntryVa = machine == 0x28 ? encodedEntry & ~1UL : encodedEntry;
+        ValidateTable(PhOff, PhEntSize, PhNum, _is64 ? 56 : 32, "program-header");
         ReadSections();
         if (_sections.Count == 0) ReadProgramHeaders();   // stripped: synthesise mapped regions from PT_LOAD
         try { ReadSymbols(); } catch { /* symbols are optional; malformed metadata must not block loading */ }
@@ -218,7 +227,7 @@ public sealed class ElfImage : IBinaryImage, IDisposable
     private void ReadSections()
     {
         int count = ShNum;
-        if (count == 0 || ShOff == 0) return;
+        if (count == 0) return;
         ValidateTable(ShOff, ShEntSize, count, _is64 ? 64 : 40, "section-header");
         // SHN_UNDEF (0) is a valid declaration that this ELF has no section-name string table.
         if (ShStrNdx != 0 && ShStrNdx < count)
@@ -266,9 +275,8 @@ public sealed class ElfImage : IBinaryImage, IDisposable
     private void ReadProgramHeaders()
     {
         int count = PhNum;
-        if (count == 0 || PhOff == 0) return;
+        if (count == 0) return;
         int required = _is64 ? 56 : 32;
-        ValidateTable(PhOff, PhEntSize, count, required, "program-header");
         int load = 0;
         for (int i = 0; i < count; i++)
         {
@@ -333,6 +341,8 @@ public sealed class ElfImage : IBinaryImage, IDisposable
                 string name = ReadTableString(strings.offset, strings.size, stName);
                 if (name.Length == 0) continue;
                 var kind = type == 2 ? NamedSymbolKind.Function : NamedSymbolKind.Data;
+                if (kind == NamedSymbolKind.Function && _arch is (Architecture.Arm or Architecture.Thumb))
+                    stValue &= ~1UL;
                 _symbols.Add(new NamedSymbol(stValue, name, kind));
             }
         }

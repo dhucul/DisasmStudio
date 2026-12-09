@@ -168,11 +168,11 @@ public sealed class MachOImage : IBinaryImage, IDisposable
 
     internal static (Architecture arch, int bitness, string name) MapCpu(int cpuType, bool is64) => cpuType switch
     {
-        CPU_TYPE_X86_64 => (Architecture.X64, 64, "x64"),
-        CPU_TYPE_X86 => (Architecture.X86, 32, "x86"),
-        CPU_TYPE_ARM64 => (Architecture.Arm64, 64, "arm64"),
-        CPU_TYPE_ARM => (Architecture.Arm, 32, "arm"),
-        _ => throw new BinaryFormatException($"Unsupported Mach-O CPU type 0x{cpuType:X}."),
+        CPU_TYPE_X86_64 when is64 => (Architecture.X64, 64, "x64"),
+        CPU_TYPE_X86 when !is64 => (Architecture.X86, 32, "x86"),
+        CPU_TYPE_ARM64 when is64 => (Architecture.Arm64, 64, "arm64"),
+        CPU_TYPE_ARM when !is64 => (Architecture.Arm, 32, "arm"),
+        _ => throw new BinaryFormatException($"Unsupported Mach-O CPU type 0x{cpuType:X} for the {(is64 ? 64 : 32)}-bit header."),
     };
 
     internal static string CpuName(int cpuType) => cpuType switch

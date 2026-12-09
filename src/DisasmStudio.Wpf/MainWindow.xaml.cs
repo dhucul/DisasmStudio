@@ -77,7 +77,7 @@ public partial class MainWindow : Window
 
     private void RetireImage(IBinaryImage image, Task analysis)
     {
-        var readers = _activeExports.Concat(_activeInstructionScans).Append(analysis).Append(_managedLoad).ToArray();
+        var readers = _activeExports.Concat(_activeInstructionScans).Concat(_imageReadTasks.Where(r => ReferenceEquals(r.Image, image)).Select(r => r.Reader)).Append(analysis).ToArray();
         _ = Task.WhenAll(readers).ContinueWith(completed =>
         {
             _ = completed.Exception;
@@ -158,6 +158,15 @@ public partial class MainWindow : Window
     private ResourceNodeVm? _selectedResource;                    // current leaf in the Resources tree (for Save)
     private ManagedAssembly? _managed;                            // the .NET model when the open image is a managed assembly
     private Task _managedLoad = Task.CompletedTask;
+    private readonly HashSet<(IBinaryImage Image, Task Reader)> _imageReadTasks = [];
+
+    // Called on the dispatcher. Removal resumes there as well.
+    private async Task TrackImageRead(IBinaryImage image, Task reader)
+    {
+        _imageReadTasks.Add((image, reader));
+        try { await reader; }
+        finally { _imageReadTasks.Remove((image, reader)); }
+    }
     private int _managedSeq;                                      // guards the async managed-load against a newer file open
     // Unified undo stack: byte patches / hex edits (kept in lock-step with the image's own undo stack) plus
     // model edits like "create function". Ctrl+Z / the Undo button pop the most recent entry, whatever its kind.
@@ -3992,7 +4001,7 @@ public partial class MainWindow : Window
         try
         {
             var task = Task.Run(() => AnalysisEngine.Analyze(image, opts, progress, token), token);
-            _analysisDone = SilentlyAwait(task);
+            _analysisDone = TrackImageRead(image, SilentlyAwait(task));
             var result = await task;
             if (token.IsCancellationRequested || _closed || generation != _documentGeneration
                 || fresh && (_dbg is not null || _mdbg is not null)) return AnalyzeOutcome.Cancelled;
@@ -4013,13 +4022,13 @@ public partial class MainWindow : Window
             PopulateLists(result);       // also invalidates _entropy (recomputed lazily on the next Entropy tab view)
             Linear.SetResult(result);
             Hex.SetImage(image);
-            if (refreshManaged) _managedLoad = ProbeManaged(image, selectTab: fresh);
+            if (refreshManaged) _managedLoad = TrackImageRead(image, ProbeManaged(image, selectTab: fresh));
             if (fresh) ProbeObjC(image);      // light up the Obj-C tab when this Mach-O carries Objective-C metadata
             SavePatchedBtn.IsEnabled = image.IsDirty;
             UndoBtn.IsEnabled = _changeStack.Count > 0;   // unified stack: also stays live for a pending create-function edit
             _funcStarts = result.Functions.Select(f => f.Va).ToArray();
 
-            ulong target = initialVa ?? (image.EntryVa != 0 ? image.EntryVa
+            ulong target = initialVa ?? (image.HasEntryPoint ? image.EntryVa
                 : result.Functions.Count > 0 ? result.Functions[0].Va : image.MinVa);
             // Don't override the C# tab that ProbeManaged just switched to for a managed assembly.
             if ((initialTab is >= 0 and <= 3 || initialTab == CenterTabs.Items.IndexOf(FunctionAssemblyTab))

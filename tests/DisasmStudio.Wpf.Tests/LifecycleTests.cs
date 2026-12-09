@@ -1009,6 +1009,67 @@ public sealed class LifecycleTests
             return _decoder.TryDecodeAt(va,out instruction);
         }
     }
+    [Fact]
+    public Task Audit_RetirementWaitsForSupersededReader() => Sta.Run(async () =>
+    {
+        using var file = new TestImage();
+        using var replacement = new TestImage();
+        var window = new MainWindow();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await Analyze(window, file.Image);
+            var tracked = (Task)Call(window, "TrackImageRead", file.Image, release.Task)!;
+            await Analyze(window, replacement.Image);
+            await Task.Delay(100);
+            Assert.True(file.Image.BackingLength > 0);
+            release.SetResult();
+            await tracked;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            while (file.Image.BackingLength != 0) await Task.Delay(10, timeout.Token);
+        }
+        finally { release.TrySetResult(); window.Close(); }
+    });
+
+    [Fact]
+    public void Audit_CopyLengthIsCappedBeforeNarrowing()
+    {
+        Assert.Equal(1L, HexView.CopyLength(7, 7));
+        Assert.Equal(1L << 20, HexView.CopyLength(0, 1UL << 63));
+        Assert.Equal(1L << 20, HexView.CopyLength(0, ulong.MaxValue));
+    }
+
+    [Fact]
+    public Task Audit_RowCellsAndCaretUseImageCoordinates() => Sta.Run(() =>
+    {
+        using var file = new TestImage(new byte[32]);
+        using var image = RawImage.Load(file.Path, 0x1003, 32);
+        var hex = new HexView();
+        hex.SetImage(image);
+        Call(hex, "SelectRange", 0x1014UL, 0x1014UL);
+        var column = typeof(HexView).GetProperty("CaretColumn", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Assert.Equal(1L, (long)column.GetValue(hex)!);
+
+        string path = Path.Combine(Path.GetDirectoryName(file.Path)!, "regions.dssnap");
+        ProcessSnapshotImage.Write(path, 64, 0, 0, [
+            new SnapshotSegment(0, [0xFE], 0, "low"),
+            new SnapshotSegment(3, [0xA1, 0xB2], 0, "next"),
+            new SnapshotSegment(ulong.MaxValue - 2, [0xCC, 0xDD], 0, "top")]);
+        var snapshot = ProcessSnapshotImage.Load(path);
+        var row = new byte[16];
+        Assert.Equal(0b11001, HexView.ReadHexRow(snapshot, 0, row));
+        Assert.Equal(0xA1, row[3]);
+        Assert.Equal(0xB2, row[4]);
+        Assert.Equal(0b11, HexView.ReadHexRow(snapshot, ulong.MaxValue - 2, row));
+        hex.SetImage(snapshot);
+        typeof(HexView).GetField("_topAddress", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(hex, ulong.MaxValue - 2);
+        object?[] hit = [new Point(10000, 0), 0UL];
+        Assert.Equal(true, Call(hex, "HitTestByte", hit));
+        Assert.Equal(ulong.MaxValue - 1, (ulong)hit[1]!);
+        return Task.CompletedTask;
+    });
+
     private sealed class TestImage : IDisposable
     {
         public string Path { get; }

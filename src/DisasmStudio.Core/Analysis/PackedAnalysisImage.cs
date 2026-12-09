@@ -116,6 +116,7 @@ internal sealed class PackedAnalysisImage : IBinaryImage
     public Architecture Arch => _inner.Arch;
     public ulong ImageBase => _inner.ImageBase;
     public ulong EntryVa => _inner.EntryVa;
+    public bool HasEntryPoint => _inner.HasEntryPoint;
     public bool IsDll => _inner.IsDll;
     public IReadOnlyList<Section> Sections => _sections;
     public IReadOnlyList<NamedSymbol> Symbols => _inner.Symbols;

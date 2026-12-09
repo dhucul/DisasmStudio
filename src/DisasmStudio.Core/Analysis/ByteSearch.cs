@@ -80,7 +80,23 @@ public static class ByteSearch
 
         ulong first = forward ? start : min;
         ulong last = forward ? lastStart : start;
-        var buffer = new byte[(int)Math.Min(max - min, Math.Min((ulong)Array.MaxLength, (ulong)ChunkSize + (ulong)pattern.Length - 1))];
+        if (token.IsCancellationRequested) return null;
+        // Bound the extra prefix-table storage to 4 MiB. Larger needles use the window matcher.
+        bool usePrefixTable = pattern.Length <= 1 << 20 && (mask is null || Array.IndexOf(mask, false) < 0);
+        int[]? prefix = null;
+        if (usePrefixTable)
+        {
+            prefix = new int[pattern.Length];
+            for (int i = 1, matched = 0; i < pattern.Length; i++)
+            {
+                if ((i & 4095) == 0 && token.IsCancellationRequested) return null;
+                while (matched > 0 && pattern[matched] != pattern[i]) matched = prefix[matched - 1];
+                if (pattern[matched] == pattern[i]) matched++;
+                prefix[i] = matched;
+            }
+        }
+        ulong windowLength = (ulong)ChunkSize + (usePrefixTable ? 0UL : (ulong)pattern.Length - 1);
+        var buffer = new byte[(int)Math.Min(max - min, Math.Min((ulong)Array.MaxLength, windowLength))];
         var hit = Scan(first, last);
         if (hit.HasValue || token.IsCancellationRequested) return hit;
         if (forward) return start > min ? Scan(min, start - 1) : null;
@@ -90,7 +106,7 @@ public static class ByteSearch
         {
             ulong end = through + (ulong)pattern.Length;
             ulong pos = from;
-            int retained = 0;
+            int retained = 0, matched = 0;
             ulong? latest = null;
             while (pos < end)
             {
@@ -105,14 +121,31 @@ public static class ByteSearch
                     foreach (var section in img.Sections)
                         if (section.StartVa > pos) next = Math.Min(next, section.StartVa);
                     pos = next;
+                    matched = 0;
                     retained = 0;
+                    continue;
+                }
+                if (prefix is not null)
+                {
+                    for (int i = 0; i < read; i++)
+                    {
+                        if ((i & 4095) == 0 && token.IsCancellationRequested) return null;
+                        while (matched > 0 && pattern[matched] != buffer[i]) matched = prefix[matched - 1];
+                        if (pattern[matched] == buffer[i]) matched++;
+                        if (matched != pattern.Length) continue;
+                        latest = pos + (ulong)i - (ulong)(pattern.Length - 1);
+                        if (forward) return latest;
+                        matched = prefix[matched - 1];
+                    }
+                    pos += (ulong)read;
                     continue;
                 }
                 int count = retained + read;
                 ulong baseVa = pos - (ulong)retained;
                 for (int i = 0; i <= count - pattern.Length; i++)
                 {
-                    if (!Matches(buffer, i, pattern, mask)) continue;
+                    if ((i & 255) == 0 && token.IsCancellationRequested) return null;
+                    if (!Matches(buffer, i, pattern, mask, token)) continue;
                     latest = baseVa + (ulong)i;
                     if (forward) return latest;
                 }
@@ -124,10 +157,13 @@ public static class ByteSearch
         }
     }
 
-    private static bool Matches(byte[] buf, int off, byte[] pat, bool[]? mask)
+    private static bool Matches(byte[] buf, int off, byte[] pat, bool[]? mask, CancellationToken token)
     {
         for (int i = 0; i < pat.Length; i++)
+        {
+            if ((i & 4095) == 0 && token.IsCancellationRequested) return false;
             if ((mask is null || mask[i]) && buf[off + i] != pat[i]) return false;
+        }
         return true;
     }
 

@@ -42,6 +42,9 @@ public interface IBinaryImage
     /// directly; the debugger hosts them in an EXE. Always false for ELF/Raw.</summary>
     bool IsDll { get; }
 
+    /// <summary>Whether EntryVa denotes an entry point, including a raw entry at zero.</summary>
+    bool HasEntryPoint => EntryVa != 0 || Format == BinaryFormat.Raw;
+
     IReadOnlyList<Section> Sections { get; }
     IReadOnlyList<NamedSymbol> Symbols { get; }
     IReadOnlyList<ImportEntry> Imports { get; }

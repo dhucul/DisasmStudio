@@ -79,6 +79,7 @@ public sealed class LiveProcessImage : IBinaryImage
     {
         var b = _eng.ReadMemory(va, dest.Length);
         b.CopyTo(dest);
+        dest[b.Length..].Clear();
         return b.Length;
     }
 }

@@ -160,8 +160,9 @@ public sealed class RawImage : IBinaryImage, IDisposable
     public int ReadVa(ulong va, Span<byte> dest)
     {
         int off = VaToOffset(va);
-        if (off < 0) return 0;
-        return _f.ReadInto(off, dest);
+        int count = _f.ReadInto(off, dest);
+        dest[count..].Clear();
+        return count;
     }
 }
 

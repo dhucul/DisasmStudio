@@ -169,6 +169,7 @@ public sealed class MappedFile : IDisposable
                 if (offset < 0) break;
                 destination[count] = ReadByte(offset);
             }
+            destination[count..].Clear();
             return count;
         }
     }
